@@ -285,7 +285,7 @@ else:
     cache[i] = gated_delta_step(S, q, k, v, alpha, beta)[0]`,[`*첫 번째는 token마다 커지고, 두 번째는 크기를 유지한다`,`둘 다 token마다 커진다`,`둘 다 크기를 유지한다`,`첫 번째는 크기를 유지하고, 두 번째는 token마다 커진다`],`이어 붙이기는 token마다 항목을 하나씩 더합니다. recurrence는 shape이 고정된 행렬을 덮어씁니다.`)]},St=Object.assign({"../content/m1.md":`# Attention
 How a token gathers information from other tokens, one weighted average at a time.
 
-=== m1-l1 | Attention as a soft lookup | 25
+=== m1-l1 | Attention as a soft lookup | 30
 A Python dictionary does a **hard lookup**: your key matches one entry exactly, or you get nothing. Attention does a **soft lookup**. Your query is compared with every key, and you get back a blend of all the values, weighted by how well each key matched.
 
 Three roles are involved:
@@ -304,15 +304,53 @@ Try it first. Turn the query and watch the weights move.
 2. Make the query longer without turning it. The weights sharpen, even though the *direction* did not change.
 3. Hide a token with its checkbox. The remaining weights still add up to 1.
 
+## The symbols
+
+The lab above did three small calculations. To write them down we need names. Each query, key and value is just a short row of numbers, called a **vector**.
+
+| Symbol | What it means | In the picture below |
+|---|---|---|
+| $T$ | how many tokens can be read | 3 |
+| $i$ | which token we are looking at | 1 = cat, 2 = sat, 3 = mat |
+| $q$ | the **query**: what we are looking for | the orange row |
+| $k_i$ | the **key** of token $i$: what it advertises | row $i$ of the blue grid |
+| $v_i$ | the **value** of token $i$: what it hands over | row $i$ of the green grid |
+| $d_k$ | how many numbers are in $q$, and in each key | 4 |
+| $s_i$ | the **score** of token $i$: how well its key matches | one number per token |
+| $a_i$ | the **weight** of token $i$: its share of the attention | one number per token, from 0 to 1 |
+| $o$ | the **output**: the blended result | the last green row |
+
+A small letter such as $k_i$ is one row. The capital $K$ is all the keys stacked on top of each other, which makes a **matrix**.
+
+Three pieces of notation do the work:
+
+- $q \\cdot k_i$ is the **dot product**: multiply the numbers in matching positions, then add them all up. It is large when the two rows point the same way.
+- $\\sum_i$ means "add this up over all tokens".
+- $e^{s}$ turns any number into a positive one, and larger scores grow much faster than small ones.
+
+## The same thing as a picture
+
+Pick a token and follow its row through the three steps. Check one of the rows by hand.
+
+@lab equation
+
 ## The equation
 
-For one query $q$ and tokens $i = 1 \\dots T$:
+Now the same three steps in symbols, for every token $i = 1 \\dots T$:
 
 $$
-s_i = \\frac{q \\cdot k_i}{\\sqrt{d_k}}, \\qquad a_i = \\frac{e^{s_i}}{\\sum_j e^{s_j}}, \\qquad o = \\sum_i a_i v_i
+\\begin{aligned}
+\\text{(1)} \\quad s_i &= \\frac{q \\cdot k_i}{\\sqrt{d_k}} \\\\[6pt]
+\\text{(2)} \\quad a_i &= \\frac{e^{s_i}}{\\sum_j e^{s_j}} \\\\[6pt]
+\\text{(3)} \\quad o &= \\sum_i a_i v_i
+\\end{aligned}
 $$
 
-Read it left to right: **score**, **normalize**, **blend**. The scores can be any real number. Softmax turns them into positive weights that sum to 1. The output is a weighted average of the values, so with a single head it can never land outside the region the values span.
+1. **Score.** Compare the query with key $i$. Dividing by $\\sqrt{d_k}$ keeps the numbers from getting too big, and the next lesson shows why that matters.
+2. **Normalize.** Divide the $e^{s_i}$ of this token by the total for all tokens. The letter $j$ also counts through the tokens. It needs its own name because $i$ is already in use. This step is called **softmax**.
+3. **Blend.** Take the share $a_i$ of each value and add everything up.
+
+The scores can be any real number. Softmax turns them into positive weights that sum to 1. The output is a weighted average of the values, so with a single head it can never land outside the region the values span.
 
 ## A small worked example
 
@@ -350,6 +388,13 @@ $$
 \\operatorname{Var}(q \\cdot k) = d_k \\quad\\Rightarrow\\quad \\text{typical size of } q \\cdot k \\approx \\sqrt{d_k}
 $$
 
+> **In words.** The longer the query and key are, the more the scores spread out. Four times as many numbers makes a typical score twice as large.
+>
+> - $\\operatorname{Var}(\\cdot)$: the **variance**, the average squared distance from the mean. Its square root is the typical size.
+> - $q \\cdot k$: the dot product, which is one score before scaling.
+> - $d_k$: how many numbers are in $q$ and in $k$.
+> - $\\Rightarrow$ means "therefore", and $\\approx$ means "is about".
+
 At $d_k = 256$, scores are typically around $\\pm 16$. Two scores that differ by 16 get a weight ratio of $e^{16}$, about 9 million to 1. Dividing by $\\sqrt{d_k}$ brings the spread back to about 1.
 
 ## Why a collapsed softmax is a problem
@@ -359,6 +404,13 @@ The derivative of softmax is
 $$
 \\frac{\\partial a_i}{\\partial s_j} = a_i(\\delta_{ij} - a_j)
 $$
+
+> **In words.** This tells you how much weight $i$ moves when you nudge score $j$ a little.
+>
+> - $\\frac{\\partial a_i}{\\partial s_j}$: the change in $a_i$ for a tiny change in $s_j$, with everything else fixed.
+> - $a_i, a_j$: the attention weights of tokens $i$ and $j$.
+> - $\\delta_{ij}$: 1 if $i$ and $j$ are the same token, otherwise 0.
+> - Example with weights $[0.7, 0.3]$: raising the first score moves the first weight up at a rate of $0.7 \\cdot (1 - 0.7) = 0.21$, and the second one down at the same rate.
 
 If one weight is almost 1 and the rest almost 0, every one of these entries is almost 0. The layer is confidently wrong or confidently right, but either way little gradient passes back through the weights. It is hard for the model to change its mind.
 
@@ -388,6 +440,18 @@ Start with $X$ of shape $(T, d)$: one row per token.
 $$
 Q = XW_Q, \\quad K = XW_K, \\quad V = XW_V, \\qquad \\text{Attn}(X) = \\operatorname{softmax}\\!\\left(\\frac{QK^\\top}{\\sqrt{d_k}}\\right)V
 $$
+
+> @shapes $X$ 4x5 x@r2 | T \\times d ; × ; $W_Q$ 5x3 q | d \\times d_k ; = ; $Q$ 4x3 q@r2 | T \\times d_k
+> @shapes $Q$ 4x3 q@r2 | T \\times d_k ; × ; $K^\\top$ 3x4 k | d_k \\times T ; = ; $QK^\\top$ 4x4 s@r2 | T \\times T
+> @shapes $A$ 4x4 s@r2 | T \\times T ; × ; $V$ 4x2 v | T \\times d_v ; = ; $\\text{Attn}(X)$ 4x2 v@r2 | T \\times d_v
+>
+> **In words.** These are the three steps of lesson 1, done for every token at once. The dark row is one token: its query, its scores, its weights and its output.
+>
+> - $X$: the input, one row of $d$ numbers for each of the $T$ tokens.
+> - $W_Q, W_K, W_V$: learned matrices that turn each token's row into its query, key and value.
+> - $Q, K, V$: all queries, keys and values, one row per token.
+> - $K^\\top$: $K$ turned on its side (the **transpose**), so that each key becomes a column. One row of $Q$ times one column of $K^\\top$ is one dot product.
+> - $A$: the attention weights. This is $QK^\\top$ divided by $\\sqrt{d_k}$, with a softmax over each row.
 
 Follow the shapes, because most attention bugs are shape bugs:
 
@@ -474,6 +538,18 @@ $$
 d_{\\text{head}} = \\frac{d}{h}, \\qquad \\text{MHA}(X) = \\operatorname{Concat}(o_1, \\dots, o_h)\\,W_O
 $$
 
+> @shapes $o_1$ 4x2 q | T \\times d_{\\text{head}} ; , ; $o_2$ 4x2 k | T \\times d_{\\text{head}} ; = ; $\\operatorname{Concat}$ 4x4 x | T \\times d
+> @shapes $\\operatorname{Concat}$ 4x4 x | T \\times d ; × ; $W_O$ 4x4 s | d \\times d ; = ; $\\text{MHA}(X)$ 4x4 v | T \\times d
+>
+> **In words.** Split the width into equal parts, let each head do attention in its own part, put the results side by side, and mix them. The picture has $h = 2$ heads.
+>
+> - $d$: the model width, the length of each token's row.
+> - $h$: the number of heads.
+> - $d_{\\text{head}}$: the length of the queries, keys and values inside one head.
+> - $o_1, \\dots, o_h$: the outputs of the heads.
+> - $\\operatorname{Concat}$: placing them next to each other, column by column.
+> - $W_O$: a learned matrix that mixes the heads.
+
 Each head works in a smaller space, so the total work is about the same as one full-width head. The final $W_O$ matters: concatenation only places head outputs next to each other, and $W_O$ lets them mix.
 
 \`\`\`python
@@ -494,6 +570,13 @@ With no biases and $d_k = d_v = d/h$, the four matrices $W_Q, W_K, W_V, W_O$ are
 $$
 \\text{params} = 4d^2
 $$
+
+> @shapes $W_Q$ 4x4 q | d \\times d ; , ; $W_K$ 4x4 k | d \\times d ; , ; $W_V$ 4x4 v | d \\times d ; , ; $W_O$ 4x4 s | d \\times d
+>
+> **In words.** Four square grids, with $d$ rows and as many columns.
+>
+> - $\\text{params}$: how many learned numbers the layer has.
+> - $d$: the model width. Doubling it makes the count four times larger.
 
 The number of heads does not appear. Splitting into more heads is free in parameters.
 
@@ -528,6 +611,15 @@ $$
 x \\leftarrow x + \\text{Attn}(\\text{Norm}(x)), \\qquad x \\leftarrow x + \\text{FFN}(\\text{Norm}(x))
 $$
 
+> @shapes $x$ 4x5 x | T \\times d ; + ; $\\text{Attn}(\\text{Norm}(x))$ 4x5 v | T \\times d ; = ; $x$ 4x5 x | T \\times d
+>
+> **In words.** The new $x$ is the old $x$ plus whatever the sublayer worked out. This happens twice: once for attention, once for the feed-forward network.
+>
+> - $x$: one row of $d$ numbers per token. Its shape never changes, so results can always be added to it.
+> - $\\leftarrow$: "becomes". Replace the left side with the right side.
+> - $\\text{Norm}$: brings each row to a standard size.
+> - $\\text{Attn}$ and $\\text{FFN}$: attention and the feed-forward network.
+
 A useful picture is a **conveyor belt**. The vector $x$ for each token rides along the belt (the *residual stream*). Every sublayer reads the belt, computes something, and *adds* its result back. Nothing is replaced unless a layer learns to cancel it.
 
 ## Why each piece is there
@@ -540,11 +632,28 @@ $$
 \\text{RMSNorm}(x) = g \\odot \\frac{x}{\\sqrt{\\frac{1}{d}\\sum_i x_i^2}}
 $$
 
+> **In words.** Divide every number in the vector by the vector's typical size, then let a learned gain stretch each position again.
+>
+> - $x_i$: the $i$-th number in one token's vector. Here $i$ counts features, not tokens.
+> - $\\sqrt{\\frac{1}{d}\\sum_i x_i^2}$: the **root mean square**. Square the $d$ numbers, average them, take the square root.
+> - $g$: the learned gains, one per feature.
+> - $\\odot$: multiply position by position, with no adding up.
+> - Example with $x = (3, 4)$ and all gains 1: the root mean square is $\\sqrt{(9 + 16)/2} \\approx 3.54$, so the result is about $(0.85, 1.13)$.
+
 **Feed-forward network.** The same small MLP is applied to every token separately. The classic form widens to $4d$ and comes back:
 
 $$
 \\text{FFN}(x) = W_2\\,\\sigma(W_1 x), \\qquad \\text{params} \\approx 2 \\cdot d \\cdot 4d = 8d^2
 $$
+
+> @shapes $W_1$ 8x2 s | 4d \\times d ; × ; $x$ 2x1 x | d \\times 1 ; = ; $W_1 x$ 8x1 x | 4d \\times 1
+> @shapes $W_2$ 2x8 s | d \\times 4d ; × ; $\\sigma(W_1 x)$ 8x1 x | 4d \\times 1 ; = ; $\\text{FFN}(x)$ 2x1 v | d \\times 1
+>
+> **In words.** Stretch the vector to four times its length, bend it with a nonlinear function, and squeeze it back.
+>
+> - $x$: one token's vector, written here as a column of $d$ numbers.
+> - $W_1, W_2$: two learned matrices. Each has $d \\cdot 4d$ numbers, which is where the count comes from.
+> - $\\sigma$: a simple nonlinear function such as ReLU or GELU, applied to each number on its own.
 
 Compare that with $4d^2$ for attention: in a classic block, about two thirds of the parameters are in the FFN.
 
@@ -618,6 +727,14 @@ $$
 \\mathcal{L} = -\\frac{1}{T-1}\\sum_{t=1}^{T-1} \\log p(x_{t+1} \\mid x_{1..t})
 $$
 
+> **In words.** At every position, look at the probability the model gave to the token that really came next. Take minus its log, then average over the positions.
+>
+> - $\\mathcal{L}$: the **loss**, one number that training tries to make small.
+> - $T$: the number of tokens. The last one has nothing after it, so there are $T-1$ predictions.
+> - $x_{1..t}$: the tokens the model has seen so far, and $x_{t+1}$: the token that really comes next.
+> - $p(\\cdot \\mid \\cdot)$: the probability of what is left of the bar, given what is right of it.
+> - $-\\log p$: the penalty. It is 0 for $p = 1$, about 0.69 for $p = 0.5$ and about 4.6 for $p = 0.01$.
+
 **Perplexity** is $e^{\\mathcal{L}}$. A perplexity of 8 means the model is, on average, as uncertain as if it were choosing among 8 equally likely tokens.
 
 ## The off-by-one that everyone meets
@@ -650,6 +767,15 @@ In cross-attention the roles split between two sequences:
 $$
 Q = X_{\\text{dec}}W_Q, \\qquad K = X_{\\text{enc}}W_K, \\qquad V = X_{\\text{enc}}W_V
 $$
+
+> @shapes $Q$ 3x3 q@r2 | T \\times d_k ; × ; $K^\\top$ 3x5 k | d_k \\times S ; = ; $QK^\\top$ 3x5 s@r2 | T \\times S
+>
+> **In words.** It is ordinary attention, except that the questions come from one sequence and the answers from another.
+>
+> - $X_{\\text{dec}}$: the decoder's token vectors, one row for each of the $T$ target tokens.
+> - $X_{\\text{enc}}$: the encoder's output, one row for each of the $S$ source tokens.
+> - $W_Q, W_K, W_V$: learned matrices, with the same roles as in self-attention.
+> - The dark row belongs to one target token. It has one score for every source token.
 
 The decoder asks and the encoder answers. If the target has $T$ tokens and the source has $S$, the score matrix is $T \\times S$: a rectangle, with no causal mask, because the whole source is already known. Padding in the source is still masked.
 
@@ -710,11 +836,29 @@ $$
 \\text{bytes} = 2 \\times L \\times h_{kv} \\times d_{head} \\times T \\times B \\times \\text{bytes per value}
 $$
 
+> @shapes $K$ 5x3 k | T \\times d_{head} ; , ; $V$ 5x3 v | T \\times d_{head}
+>
+> **In words.** Count every number that has to be kept, then multiply by the size of one number. The picture shows what one KV head stores for one sequence: one new row in each grid per token.
+>
+> - $L$: the number of layers. Each one has its own cache.
+> - $h_{kv}$: the number of key-value heads in a layer.
+> - $d_{head}$: how many numbers are in one key or one value.
+> - $T$: the number of tokens stored so far.
+> - $B$: the batch size, the number of sequences handled at the same time.
+> - Bytes per value: 2 for 16-bit numbers, 1 for 8-bit.
+
 The leading 2 is for K and V. Take 32 layers, 32 heads of size 128, 16-bit values and 8,192 tokens:
 
 $$
 2 \\cdot 32 \\cdot 32 \\cdot 128 \\cdot 8192 \\cdot 2 = 4{,}294{,}967{,}296 \\text{ bytes} = 4 \\text{ GiB}
 $$
+
+> **In words.** The same formula with numbers in it, in the same order.
+>
+> - $2 \\cdot 32 \\cdot 32$: K and V, for 32 layers with 32 heads each.
+> - $128 \\cdot 8192$: 128 numbers per token, for 8,192 tokens.
+> - The last $2$: two bytes per number. The batch size is 1, so it is left out.
+> - One GiB is $1024^3$ bytes, about $1.07 \\cdot 10^9$.
 
 That is for **one** conversation.
 
@@ -745,6 +889,14 @@ $$
 \\text{Attn}(PX) = P\\,\\text{Attn}(X)
 $$
 
+> @shapes $P$ 3x3 s@perm | T \\times T ; × ; $X$ 3x4 x@r2 | T \\times d ; = ; $PX$ 3x4 x@r1 | T \\times d
+>
+> **In words.** Shuffle the tokens and then apply attention, or apply attention and then shuffle the results: you get the same thing.
+>
+> - $X$: the input, one row per token.
+> - $P$: a **permutation matrix**. Each row and each column has a single 1 (dark) and zeros elsewhere. Multiplying by it only changes the order of the rows.
+> - $PX$: the same rows in a new order. In the picture, row 2 has moved to the top.
+
 To such a layer, "dog bites man" and "man bites dog" are the same bag of words. A causal mask leaks some order, because later tokens see more, but on its own that is a weak signal.
 
 ## First answer: add a position vector
@@ -754,6 +906,13 @@ The original transformer added a vector $p_t$ to each token embedding:
 $$
 x_t \\leftarrow x_t + p_t
 $$
+
+> @shapes $x_t$ 1x5 x | 1 \\times d ; + ; $p_t$ 1x5 q | 1 \\times d ; = ; $x_t$ 1x5 x | 1 \\times d
+>
+> **In words.** Add the vector for the position to the vector for the token, number by number.
+>
+> - $x_t$: the embedding of the token at position $t$. It says *what* the token is.
+> - $p_t$: a vector of the same length that depends only on $t$. It says *where* the token is.
 
 It used sines and cosines at different speeds. GPT-2 and BERT learned one vector per position. Both have weaknesses:
 
@@ -768,6 +927,14 @@ Language mostly cares about **relative** position. "The adjective just before th
 $$
 \\text{score}(m, n) = f(\\text{content}_m, \\text{content}_n, \\; m - n)
 $$
+
+> **In words.** The score may depend on what the two tokens are and on how far apart they are, but not on where in the text they stand.
+>
+> - $m$: the position of the token that asks (the query).
+> - $n$: the position of the token that is read (the key).
+> - $\\text{content}_m, \\text{content}_n$: what the two tokens are.
+> - $m - n$: the distance between them.
+> - $f$: some function. The point is only what goes into it.
 
 We also want it to need no extra parameters, and to work with ordinary dot-product attention so that existing fast kernels still apply. RoPE delivers all of this with one geometric trick.
 
@@ -795,11 +962,27 @@ $$
 R(\\phi) = \\begin{pmatrix} \\cos\\phi & -\\sin\\phi \\\\ \\sin\\phi & \\cos\\phi \\end{pmatrix}
 $$
 
+> **In words.** Multiplying a pair of numbers by this matrix turns the arrow anticlockwise by the angle $\\phi$. Its length stays the same.
+>
+> - $\\phi$: the angle, the Greek letter "phi".
+> - $\\cos\\phi, \\sin\\phi$: where the arrow $(1, 0)$ ends up after the turn. This is the first column.
+> - The second column is where the arrow $(0, 1)$ ends up.
+> - Example: for $\\phi = 90°$, the arrow $(1, 0)$ turns into $(0, 1)$.
+
 Rotate the query at position $m$ by $m\\theta$ and the key at position $n$ by $n\\theta$:
 
 $$
 (R(m\\theta)\\,q)^\\top (R(n\\theta)\\,k) = q^\\top R(m\\theta)^\\top R(n\\theta)\\, k = q^\\top R\\big((n-m)\\theta\\big)\\, k
 $$
+
+> @shapes $q^\\top$ 1x2 q | 1 \\times 2 ; × ; $R\\big((n-m)\\theta\\big)$ 2x2 s | 2 \\times 2 ; × ; $k$ 2x1 k | 2 \\times 1 ; = ; $\\text{score}$ 1x1 s | 1 \\times 1
+>
+> **In words.** Turning both vectors by their own positions gives the same score as turning only the key, by the gap between the positions.
+>
+> - $q, k$: the query and the key, here with two numbers each.
+> - $q^\\top k$: another way to write the dot product $q \\cdot k$, as a row times a column.
+> - $m, n$: the positions of the query and the key.
+> - $\\theta$: how far a vector turns per position, the Greek letter "theta".
 
 Two facts do the work: the transpose of a rotation is the rotation backwards, and rotations add their angles. Position $m$ and position $n$ disappear, leaving only $n - m$.
 
@@ -833,6 +1016,16 @@ $$
 \\theta_i = \\text{base}^{-2i/d}, \\qquad i = 0, 1, \\dots, \\tfrac{d}{2} - 1
 $$
 
+> @shapes $q$ 1x8 q@pairs | 1 \\times d
+>
+> **In words.** Cut the vector into pairs of numbers, as in the picture. Every pair gets its own speed, and each one is slower than the pair before it.
+>
+> - $d$: the size of the head, so there are $d/2$ pairs.
+> - $i$: which pair, counted from 0. Here it does not count tokens.
+> - $\\theta_i$: the angle that pair $i$ turns for each token, in radians.
+> - $\\text{base}^{-2i/d}$: a negative power means "one divided by", so it is $1/\\text{base}^{2i/d}$.
+> - Example with $d = 4$ and base 10,000: $\\theta_0 = 1$ and $\\theta_1 = 0.01$.
+
 The usual base is 10,000. Pair 0 turns by 1 radian per token. The last pair turns by about $1/10{,}000$ radian per token.
 
 @lab ropeFreq
@@ -850,6 +1043,13 @@ $$
 \\text{score}(m,n) = \\sum_{i=0}^{d/2-1} q_{(i)}^\\top R\\big((n-m)\\theta_i\\big)\\,k_{(i)}
 $$
 
+> **In words.** Work out the two-dimensional score for each pair on its own, then add up the results.
+>
+> - $q_{(i)}, k_{(i)}$: the two numbers that belong to pair $i$ in the query and in the key.
+> - $n - m$: the gap between the two tokens.
+> - $R\\big((n-m)\\theta_i\\big)$: the rotation by that gap, at the speed of pair $i$.
+> - $\\sum_{i=0}^{d/2-1}$: add up over all the pairs, from the first to the last.
+
 For identical $q$ and $k$ with equal energy in each pair, this is proportional to $\\sum_i \\cos((n-m)\\theta_i)$. The sum is largest at gap 0 and falls off with distance, unevenly, because the fast pairs drift out of step with each other. This gives a mild built-in preference for nearby tokens. The model can use or override it, since it learns what to put in each pair.
 
 ## Wavelength
@@ -859,6 +1059,12 @@ The **wavelength** of a pair is the number of tokens for a full turn:
 $$
 \\lambda_i = \\frac{2\\pi}{\\theta_i} = 2\\pi \\cdot \\text{base}^{2i/d}
 $$
+
+> **In words.** A full turn, divided by the turn made for each token, is the number of tokens it takes to come back round.
+>
+> - $\\lambda_i$: the wavelength of pair $i$ in tokens, the Greek letter "lambda".
+> - $2\\pi$: a full turn in radians, about 6.28.
+> - $\\theta_i$: the angle that pair $i$ turns for each token.
 
 Pair 0 repeats every 6.28 tokens. With base 10,000 the slowest pairs approach $2\\pi \\cdot 10{,}000 \\approx 62{,}832$ tokens.
 
@@ -874,6 +1080,13 @@ No rotation matrix is built in practice. For each pair, write the rotation out b
 $$
 \\begin{pmatrix} x_1' \\\\ x_2' \\end{pmatrix} = \\begin{pmatrix} x_1\\cos\\phi - x_2\\sin\\phi \\\\ x_1\\sin\\phi + x_2\\cos\\phi \\end{pmatrix}
 $$
+
+> **In words.** Each new number is a mix of both old numbers. The rotation matrix has simply been multiplied out.
+>
+> - $x_1, x_2$: the two numbers of one pair before the turn.
+> - $x_1', x_2'$: the same pair after the turn. The small mark means "new".
+> - $\\phi$: the angle, which is the token's position times the speed of this pair.
+> - Example: for $\\phi = 90°$, the pair $(x_1, x_2)$ becomes $(-x_2, x_1)$.
 
 \`\`\`python
 def rope_cache(T, d_head, base=10000.0, start=0):
@@ -923,6 +1136,13 @@ RoPE is defined for any position, so why does a model trained on 4,096 tokens fa
 $$
 m \\rightarrow m / s, \\qquad s = \\frac{L_{\\text{new}}}{L_{\\text{train}}}
 $$
+
+> **In words.** Pretend that the tokens stand closer together than they do, so that the longest input still looks like one the model has seen.
+>
+> - $m$: the position of a token.
+> - $s$: the stretch factor, how many times longer the new range is.
+> - $L_{\\text{new}}, L_{\\text{train}}$: the length you want, and the length used in training.
+> - Example: going from 4,096 to 16,384 tokens gives $s = 4$, so position 8,000 is treated as position 2,000.
 
 Every angle is now within the trained range. The downside is that the fast pairs also slow down, so neighbouring tokens become harder to tell apart.
 
@@ -993,6 +1213,16 @@ $$
 O = (QK^\\top)\\,V = Q\\,(K^\\top V)
 $$
 
+> @shapes $Q$ 5x2 q | T \\times d ; × ; $K^\\top$ 2x5 k | d \\times T ; = ; $QK^\\top$ 5x5 s | T \\times T
+> @shapes $K^\\top$ 2x5 k | d \\times T ; × ; $V$ 5x2 v | T \\times d ; = ; $K^\\top V$ 2x2 m | d \\times d
+>
+> **In words.** Both orders give the same answer. The first builds a large table with one entry for every pair of tokens. The second builds a small one that does not grow with the text.
+>
+> - $O$: the outputs, one row per token.
+> - $Q, K, V$: the queries, keys and values, one row per token.
+> - $T$: the number of tokens, and $d$: the length of each query, key and value.
+> - The brackets show which product is worked out first. The scaling by $\\sqrt{d_k}$ is left out here.
+
 | Order | Intermediate | Cost |
 |---|---|---|
 | $(QK^\\top)V$ | $T \\times T$ | $O(T^2 d)$ |
@@ -1008,11 +1238,24 @@ $$
 \\text{sim}(q, k) = \\phi(q)^\\top \\phi(k)
 $$
 
-where $\\phi$ is a feature map applied to each vector separately. Katharopoulos et al. (2020) used $\\phi(x) = \\text{elu}(x) + 1$, which is always positive. Keeping the normalization, the output is
+> **In words.** Change the query and the key separately first, then take an ordinary dot product of the results.
+>
+> - $\\text{sim}(q, k)$: how similar the two are. It takes the place of $e^{q \\cdot k}$ in softmax attention.
+> - $\\phi(q), \\phi(k)$: the query and the key after the change. This $\\phi$ is a function, not the angle from module 3.
+> - $\\phi(q)^\\top \\phi(k)$: a row times a column, which is one number.
+
+Here $\\phi$ is a feature map applied to each vector separately. Katharopoulos et al. (2020) used $\\phi(x) = \\text{elu}(x) + 1$, which is always positive. Keeping the normalization, the output is
 
 $$
 o_t = \\frac{\\sum_{i \\le t} v_i\\,\\big(\\phi(k_i)^\\top \\phi(q_t)\\big)}{\\sum_{i \\le t} \\phi(k_i)^\\top \\phi(q_t)}
 $$
+
+> **In words.** This is still a weighted average of the values, as in lesson 1. Only the way of measuring similarity is new.
+>
+> - $o_t$: the output for token $t$.
+> - $\\sum_{i \\le t}$: add up over token $t$ and everything before it, but nothing after it.
+> - Top: each value $v_i$ times the similarity of its key to the query $q_t$.
+> - Bottom: the total of those similarities, so that the weights add up to 1.
 
 Several later models, including the DeltaNet family, drop the denominator and normalize in other ways.
 
@@ -1039,6 +1282,16 @@ $$
 S_t = S_{t-1} + v_t k_t^\\top, \\qquad o_t = S_t\\, q_t
 $$
 
+> @shapes $S_t$ 2x3 m | d_v \\times d_k ; = ; $S_{t-1}$ 2x3 m | d_v \\times d_k ; + ; $v_t$ 2x1 v | d_v \\times 1 ; × ; $k_t^\\top$ 1x3 k | 1 \\times d_k
+> @shapes $S_t$ 2x3 m | d_v \\times d_k ; × ; $q_t$ 3x1 q | d_k \\times 1 ; = ; $o_t$ 2x1 v | d_v \\times 1
+>
+> **In words.** To write, add a small table that links this key to this value. To read, multiply the memory by a query.
+>
+> - $S_t$: the memory after token $t$, and $S_{t-1}$: the memory just before it. The size never changes.
+> - $v_t, k_t, q_t$: the value, key and query of token $t$, written as columns.
+> - $v_t k_t^\\top$: a column times a row. Entry (row 1, column 2) is the first number of $v_t$ times the second number of $k_t$.
+> - $o_t$: what the memory answers.
+
 The **outer product** $v_t k_t^\\top$ is a matrix that means "when asked about $k_t$, answer $v_t$". Adding it to $S$ writes that association into memory. Multiplying $S$ by $q$ reads.
 
 @lab memory:basic
@@ -1056,6 +1309,12 @@ Expand the read after several writes:
 $$
 S_t\\,q = \\sum_i v_i\\,(k_i^\\top q)
 $$
+
+> **In words.** Asking the memory once is the same as asking every stored pair in turn and adding up the answers.
+>
+> - $S_t\\,q$: what the memory returns for the query $q$.
+> - $k_i^\\top q$: one number, how well the $i$-th stored key matches the query.
+> - $v_i$: the value that was stored with that key.
 
 Every stored value comes back, weighted by how well its key matches the query. That is attention without softmax. If the keys are orthogonal unit vectors and $q = k_j$, all terms vanish except $v_j$.
 
@@ -1086,6 +1345,12 @@ For random unit vectors in $d$ dimensions, the dot product has mean 0 and standa
 $$
 \\text{noise-to-signal} \\approx \\sqrt{\\frac{n-1}{d}}
 $$
+
+> **In words.** More stored items give more noise. Longer keys give less.
+>
+> - Noise-to-signal: the size of the error divided by the size of the right answer. At 0.5, the error is about half as large as the answer.
+> - $n$: how many items have been written. One of them is the answer, so $n - 1$ are in the way.
+> - $d$: how many numbers are in a key.
 
 With $d = 128$ and $n = 33$, that is $\\sqrt{32/128} = 0.5$. The memory fails gradually and not at a sharp limit.
 
@@ -1123,11 +1388,25 @@ $$
 S_t = \\alpha\\,S_{t-1} + v_t k_t^\\top
 $$
 
+> @shapes $S_t$ 2x3 m | d_v \\times d_k ; = ; $\\alpha\\,\\cdot$ ; $S_{t-1}$ 2x3 m | d_v \\times d_k ; + ; $v_t$ 2x1 v | d_v \\times 1 ; × ; $k_t^\\top$ 1x3 k | 1 \\times d_k
+>
+> **In words.** Shrink the whole memory a little, then write as before.
+>
+> - $\\alpha$: the decay, one number between 0 and 1, the Greek letter "alpha". With $\\alpha = 0.9$, 90% of everything is kept at each step.
+> - $S_{t-1}, S_t$: the memory before and after this token.
+> - $v_t k_t^\\top$: the new item, the value linked to its key.
+
 A write that is $n$ steps old has been multiplied by $\\alpha^n$. The **half-life** is the age at which half remains:
 
 $$
 \\alpha^n = \\tfrac12 \\quad\\Rightarrow\\quad n = \\frac{\\ln 0.5}{\\ln \\alpha}
 $$
+
+> **In words.** Keep multiplying by $\\alpha$ until half is left, and count the steps.
+>
+> - $n$: the number of steps, and $\\alpha^n$: $\\alpha$ multiplied by itself $n$ times.
+> - $\\ln$: the **natural logarithm**. It answers "which power?", so it brings $n$ down from the exponent.
+> - Both logarithms are negative, so $n$ comes out positive.
 
 | $\\alpha$ | Half-life in tokens |
 |---|---|
@@ -1143,6 +1422,12 @@ $$
 S_t = \\alpha_t\\,S_{t-1} + v_t k_t^\\top
 $$
 
+> **In words.** This is the same update as before. The only new thing is the small $t$ on $\\alpha$.
+>
+> - $\\alpha_t$: the **gate** for token $t$, between 0 and 1. Each token gets its own, worked out from that token.
+> - $S_{t-1}, S_t$: the memory before and after this token.
+> - $v_t k_t^\\top$: the new item.
+
 A learned gate can stay near 1 through a paragraph, so that everything is kept, and drop near 0 at a document boundary, so that the slate is wiped. A fixed decay cannot do both.
 
 ## The parallel view survives
@@ -1152,6 +1437,13 @@ Unrolling the recurrence, token $j$ reaches token $i$ scaled by the product of t
 $$
 o_i = \\sum_{j \\le i} \\Big(\\prod_{l=j+1}^{i}\\alpha_l\\Big)\\, v_j\\,(k_j^\\top q_i)
 $$
+
+> **In words.** Every earlier value comes back, weighted by two things: how much of it has survived, and how well its key matches.
+>
+> - $i$: the token that reads now, and $j$: an earlier token (or $i$ itself) that wrote.
+> - $\\prod_{l=j+1}^{i}\\alpha_l$: like $\\sum$, but multiply instead of adding. It is the product of all gates after token $j$, up to token $i$.
+> - $k_j^\\top q_i$: how well the key of $j$ matches the query of $i$.
+> - Example with $j = 1$ and $i = 3$: the surviving share is $\\alpha_2 \\cdot \\alpha_3$.
 
 Scalars multiply in any order, so the products come from one cumulative product. Training stays easy to run in parallel.
 
@@ -1191,6 +1483,16 @@ $$
 S_t = S_{t-1}\\,(I - \\beta_t k_t k_t^\\top) + \\beta_t v_t k_t^\\top
 $$
 
+> @shapes $S_t$ 2x3 m | d_v \\times d_k ; = ; $S_{t-1}$ 2x3 m | d_v \\times d_k ; × ; $I - \\beta_t k_t k_t^\\top$ 3x3 k | d_k \\times d_k ; + ; $\\beta_t v_t$ 2x1 v | d_v \\times 1 ; × ; $k_t^\\top$ 1x3 k | 1 \\times d_k
+>
+> **In words.** Take the old memory, remove what it says about this key, then add the new value for this key.
+>
+> - $S_{t-1}, S_t$: the memory before and after this token.
+> - $\\beta_t$: the write strength, between 0 and 1, the Greek letter "beta".
+> - $I$: the **identity matrix**, with 1 on the diagonal and 0 elsewhere. Multiplying by it changes nothing.
+> - $k_t k_t^\\top$: a column times a row. This table picks out the part of the memory that lies along $k_t$.
+> - $v_t k_t^\\top$: the new item, the value linked to its key.
+
 The first term **erases** along $k_t$. The second **writes** the new value there.
 
 @lab memory:delta
@@ -1208,6 +1510,13 @@ Read back just after a write, using $q = k_t$:
 $$
 S_t k_t = \\big(1 - \\beta_t \\lVert k_t \\rVert^2\\big)\\,v_t^{\\text{old}} + \\beta_t \\lVert k_t \\rVert^2\\, v_t
 $$
+
+> **In words.** Right after the write, the memory returns a mix of the old value and the new one.
+>
+> - $S_t k_t$: what the memory answers for the key that was just written.
+> - $v_t^{\\text{old}}$: what it answered for that key before the write.
+> - $\\lVert k_t \\rVert^2$: the squared length of the key. Square its numbers and add them up.
+> - Example with $\\lVert k_t \\rVert = 1$, $\\beta_t = 0.5$, old value 4 and new value 8: the memory returns $0.5 \\cdot 4 + 0.5 \\cdot 8 = 6$.
 
 With $\\lVert k_t \\rVert = 1$ this is a clean blend: $(1-\\beta_t)\\,\\text{old} + \\beta_t\\,\\text{new}$. So $\\beta_t$ is a **write strength**: 0 ignores the token and 1 replaces fully. If keys were not normalized, a long key could make $1 - \\beta \\lVert k \\rVert^2$ less than $-1$, and repeated writes would blow up. Gated DeltaNet applies L2 normalization to queries and keys for this stability.
 
@@ -1230,17 +1539,38 @@ $$
 \\mathcal{L}_t(S) = \\tfrac12\\lVert S k_t - v_t \\rVert^2
 $$
 
-and its gradient is
+> **In words.** Compare what the memory answers with what it should answer, and turn the difference into one number.
+>
+> - $\\mathcal{L}_t(S)$: the error at step $t$, for a given memory $S$.
+> - $S k_t$: the memory's answer for the key, and $v_t$: the right answer.
+> - $\\lVert \\cdot \\rVert^2$: square every number in the difference and add them up.
+> - $\\tfrac12$: only there to make the next formula tidy.
+
+Its gradient is
 
 $$
 \\nabla_S \\mathcal{L}_t = (S k_t - v_t)\\,k_t^\\top
 $$
+
+> @shapes $\\nabla_S \\mathcal{L}_t$ 2x3 m | d_v \\times d_k ; = ; $S k_t - v_t$ 2x1 v | d_v \\times 1 ; × ; $k_t^\\top$ 1x3 k | 1 \\times d_k
+>
+> **In words.** The gradient says how the error would change if you raised each number in the memory a little.
+>
+> - $\\nabla_S \\mathcal{L}_t$: the **gradient**, a table of the same size as $S$ with one entry for each number in it.
+> - $S k_t - v_t$: the mistake, the memory's answer minus the right answer.
+> - $k_t^\\top$: the key as a row. It spreads the mistake over the columns that this key uses.
 
 One gradient step from $S_{t-1}$ with learning rate $\\beta_t$ gives
 
 $$
 S_t = S_{t-1} - \\beta_t (S_{t-1}k_t - v_t)k_t^\\top
 $$
+
+> **In words.** The new memory is the old one, moved a step in the direction that makes the error smaller.
+>
+> - $S_{t-1}, S_t$: the memory before and after the step.
+> - $\\beta_t$: the size of the step.
+> - $(S_{t-1}k_t - v_t)k_t^\\top$: the gradient from above. The minus sign in front goes against it, which is downhill.
 
 This is exactly the DeltaNet update.
 
@@ -1273,6 +1603,15 @@ Decay has the opposite profile. **Gated DeltaNet** uses both:
 $$
 \\boxed{\\;S_t = \\alpha_t\\,S_{t-1}\\,(I - \\beta_t k_t k_t^\\top) + \\beta_t v_t k_t^\\top\\;}
 $$
+
+> @shapes $S_t$ 2x3 m | d_v \\times d_k ; = ; $\\alpha_t\\,\\cdot$ ; $S_{t-1}$ 2x3 m | d_v \\times d_k ; × ; $I - \\beta_t k_t k_t^\\top$ 3x3 k | d_k \\times d_k ; + ; $\\beta_t v_t$ 2x1 v | d_v \\times 1 ; × ; $k_t^\\top$ 1x3 k | 1 \\times d_k
+>
+> **In words.** This is the delta rule from lesson 1 of this module, with one extra number in front of the old memory.
+>
+> - $\\alpha_t$: the gate, one number between 0 and 1 for the whole memory. It decides how much of everything is kept.
+> - $\\beta_t$: the write strength, also between 0 and 1. It only affects what is stored under this key.
+> - $I - \\beta_t k_t k_t^\\top$: the part that erases along $k_t$.
+> - $v_t k_t^\\top$: the new item, the value linked to its key.
 
 Read it from the inside out: take the old memory, erase along the current key ($\\beta_t$), fade everything ($\\alpha_t$), then write the new value ($\\beta_t$).
 
@@ -1355,6 +1694,14 @@ $$
 \\text{values per layer} = h \\times d_v \\times d_k
 $$
 
+> @shapes $S$ 4x4 m | d_v \\times d_k
+>
+> **In words.** Each head keeps one table like this. Count the entries in one table, then multiply by the number of heads.
+>
+> - $h$: the number of heads.
+> - $d_v$: how many numbers are in a value (the rows).
+> - $d_k$: how many numbers are in a key (the columns).
+
 There is no $T$ in the formula. With 32 heads of $128 \\times 128$ at 16 bits, a layer needs exactly 1 MiB, for 100 tokens or for 1 million.
 
 ## Where it stands
@@ -1383,11 +1730,29 @@ $$
 u_t = \\beta_t\\,(v_t - S_{t-1}k_t) \\quad\\Rightarrow\\quad S_t = S_{t-1} + u_t k_t^\\top
 $$
 
+> @shapes $S_t$ 2x3 m | d_v \\times d_k ; = ; $S_{t-1}$ 2x3 m | d_v \\times d_k ; + ; $u_t$ 2x1 v | d_v \\times 1 ; × ; $k_t^\\top$ 1x3 k | 1 \\times d_k
+>
+> **In words.** Find out what is still missing, and write only that.
+>
+> - $u_t$: the vector that is really written at step $t$.
+> - $S_{t-1}k_t$: what the memory already answers for this key.
+> - $v_t - S_{t-1}k_t$: the missing part, the new value minus the present answer.
+> - $\\beta_t$: the write strength.
+
 So DeltaNet *is* additive linear attention, but with corrected values $u_t$ in place of $v_t$. If we could find every $u_t$ quickly, the rest would be the easy parallel form. Expand $S_{t-1}$ in the definition:
 
 $$
 u_t = \\beta_t\\Big(v_t - S_0k_t - \\sum_{i<t} u_i\\,(k_i^\\top k_t)\\Big)
 $$
+
+> @shapes $A$ 4x4 s@tril | T \\times T ; × ; $U$ 4x2 v@r3 | T \\times d_v ; = ; $\\text{rhs}$ 4x2 v@r3 | T \\times d_v
+>
+> **In words.** Start from the new value. Subtract what the starting memory says, then subtract what each earlier write adds for this key.
+>
+> - $S_0$: the memory before the first token of the text.
+> - $\\sum_{i<t}$: add up over all tokens before $t$.
+> - $k_i^\\top k_t$: one number, how much an earlier key overlaps with the present one. If it is 0, that write does not matter here.
+> - The picture shows all steps at once. Row $t$ of $U$ is $u_t$, and the dark triangle shows that each row depends only on itself and on earlier rows. The right-hand side "rhs" holds what is known from the start: $\\beta_t(v_t - S_0 k_t)$.
 
 Each $u_t$ depends linearly on the earlier ones. That is a **triangular system of linear equations**. Its matrix is built from $KK^\\top$, all key-to-key dot products, computed in a single matrix multiplication. GPUs solve triangular systems well.
 
@@ -1435,6 +1800,16 @@ A normal transformer with 24 layers has 24 different sets of weights. A **looped
 $$
 h_0 = P(x), \\qquad h_{r+1} = F_\\theta(h_r), \\qquad \\hat{y} = G(h_R)
 $$
+
+> @shapes $h_r$ 4x5 x | T \\times d ; → ; $h_{r+1}$ 4x5 x | T \\times d
+>
+> **In words.** Prepare the input, run the same block $R$ times, then produce the answer. What goes in and what comes out have the same shape, so the output can be fed straight back in.
+>
+> - $x$: the input tokens.
+> - $h_r$: the **hidden state** after $r$ loops, one row of $d$ numbers per token.
+> - $\\theta$: the weights of the block. In this module $\\theta$ is not an angle.
+> - $R$: the total number of loops, so $h_R$ is the state after the last one.
+> - $\\hat{y}$: the prediction. The hat means "estimated".
 
 $P$ prepares the input, $F_\\theta$ is the recurrent core (one or more transformer layers) and $G$ produces the output. The same $\\theta$ is used in every iteration. The terms *recurrent-depth*, *weight-tied* and *looped* transformer all refer to this idea.
 
@@ -1491,13 +1866,18 @@ One attention layer can do one lookup: "what does A point to?" The next lookup n
 
 ## Doubling
 
-If every token already knows its $n$-step destination, then one more lookup, "what is the $n$-step destination of my $n$-step destination?", gives the $2n$-step destination. Reaching $p$ steps therefore needs only about
+If every token already knows its $n$-step destination, then one more lookup, "what is the $n$-step destination of my $n$-step destination?", gives the $2n$-step destination. Once the first step is known, reaching $p$ steps therefore needs only about this many more loops:
 
 $$
 \\lceil \\log_2 p \\rceil
 $$
 
-further loops after the first step is known.
+> **In words.** Count how many times you have to double 1 to reach $p$, and round up.
+>
+> - $p$: how many steps ahead you want to know.
+> - $\\log_2 p$: the power of 2 that gives $p$, which is the number of doublings.
+> - $\\lceil \\cdot \\rceil$: round up to the next whole number.
+> - Example with $p = 10$: $\\log_2 10 \\approx 3.32$, so 4 loops. The reach goes 2, 4, 8, 16.
 
 It is the *same operation* in each round, which is why weight sharing fits well. A model with unshared layers would have to learn the lookup separately in every layer.
 
@@ -1544,11 +1924,24 @@ $$
 h_{r+1} = F_\\theta(h_r, e)
 $$
 
+> **In words.** Every loop looks at two things: where it is now, and the original input.
+>
+> - $h_r$: the state after $r$ loops, and $h_{r+1}$: the state after one more.
+> - $F_\\theta$: the shared block with its weights $\\theta$.
+> - $e$: the original input embedding. It is the same in every loop, so it cannot be forgotten.
+
 A linear example shows what this does. With $h_{r+1} = g\\,h_r + e$ and $|g| < 1$:
 
 $$
 h^* = g\\,h^* + e \\quad\\Rightarrow\\quad h^* = \\frac{e}{1 - g}
 $$
+
+> **In words.** Look for the value that a loop leaves unchanged: put the same $h^*$ on both sides and solve for it.
+>
+> - $h^*$: the fixed point, the value where the state comes to rest.
+> - $g$: the **gain**, the share of the old state that each loop keeps.
+> - $e$: the input that is added again in every loop.
+> - Example with $g = 0.8$ and $e = 2$: $h^* = 2/0.2 = 10$. Check it: $0.8 \\cdot 10 + 2 = 10$.
 
 The state settles at a **fixed point** determined by $e$, regardless of where it started. This is called *path independence*. In practice it means that running extra loops is safe: the state has converged and further loops change little.
 
@@ -1557,6 +1950,12 @@ The distance to the fixed point shrinks by a factor of $g$ per loop:
 $$
 h_r - h^* = g^r\\,(h_0 - h^*)
 $$
+
+> **In words.** The distance that is left after $r$ loops is the distance at the start, multiplied by $g$ once for each loop.
+>
+> - $h_r - h^*$: how far the state still is from the fixed point after $r$ loops.
+> - $h_0 - h^*$: how far it was at the start.
+> - $g^r$: $g$ multiplied by itself $r$ times. With $g = 0.5$, every loop halves the distance.
 
 ## What Huginn does
 
@@ -1618,6 +2017,13 @@ The same $\\theta$ is used $R$ times, so its gradient is a **sum** over the uses
 $$
 \\frac{\\partial \\mathcal{L}}{\\partial \\theta} = \\sum_{r} \\frac{\\partial \\mathcal{L}}{\\partial h_{r+1}}\\,\\frac{\\partial h_{r+1}}{\\partial \\theta}\\Big|_{\\text{use } r}
 $$
+
+> **In words.** Work out one contribution for every time the weights were used, and add them all up.
+>
+> - $\\frac{\\partial \\mathcal{L}}{\\partial \\theta}$: how the loss $\\mathcal{L}$ changes when the shared weights $\\theta$ change a little.
+> - $\\frac{\\partial \\mathcal{L}}{\\partial h_{r+1}}$: how the loss changes when the state after that loop changes.
+> - $\\frac{\\partial h_{r+1}}{\\partial \\theta}$: how that state changes with the weights, counting only their use in this one loop.
+> - $\\sum_r$: add up over all the loops.
 
 Autograd does this without extra code. The useful consequence is that these terms can point in different directions. If loop 1 wants a weight to rise and loop 6 wants it to fall, they partly cancel. That tension is the price of sharing.
 
@@ -1696,11 +2102,25 @@ $$
 q = \\operatorname{clamp}\\!\\big(\\operatorname{round}(x/s),\\ q_{\\min},\\ q_{\\max}\\big), \\qquad \\hat{x} = s \\cdot q
 $$
 
+> **In words.** Measure $x$ in steps of size $s$, round to a whole number of steps, and keep that whole number. To get the value back, multiply by the step size.
+>
+> - $x$: the original number, and $\\hat{x}$: the number you get back.
+> - $s$: the scale, the distance between two grid points.
+> - $q$: the stored integer. In this module $q$ is not a query.
+> - $\\operatorname{clamp}$: if the result is outside the limits $q_{\\min}$ and $q_{\\max}$, use the nearest limit.
+> - Example with $s = 0.2$ and $x = 0.47$: $x/s = 2.35$, so $q = 2$ and $\\hat{x} = 0.4$.
+
 You store the small integer $q$ for every value, and one $s$ for the whole group. For symmetric $b$-bit quantization:
 
 $$
 q_{\\max} = 2^{b-1} - 1, \\qquad s = \\frac{\\max|x|}{q_{\\max}}
 $$
+
+> **In words.** Choose the step so that the largest value lands exactly on the last grid point.
+>
+> - $b$: the number of bits for each value.
+> - $q_{\\max}$: the largest integer. Half of the $2^b$ codes go to negative numbers and one goes to zero, which leaves $2^{b-1} - 1$.
+> - $\\max|x|$: the largest value in the group, ignoring the sign.
 
 For 8 bits $q_{\\max} = 127$, and for 4 bits it is $7$.
 
@@ -1711,6 +2131,12 @@ Inside the range, rounding moves a value by at most $s/2$. If the errors are spr
 $$
 \\text{MSE} \\approx \\frac{s^2}{12}
 $$
+
+> **In words.** The typical squared error depends only on the step size.
+>
+> - $\\text{MSE}$: the **mean squared error**, the average of $(x - \\hat{x})^2$.
+> - $s$: the scale, the distance between grid points.
+> - $12$: this comes from averaging the square of an error that is spread evenly between $-s/2$ and $s/2$.
 
 Each additional bit halves $s$ (roughly), so it cuts the squared error by about **4**.
 
@@ -1736,9 +2162,22 @@ $$
 s = \\frac{x_{\\max} - x_{\\min}}{2^b - 1}, \\qquad z = \\operatorname{round}\\!\\left(\\frac{-x_{\\min}}{s}\\right)
 $$
 
+> **In words.** Spread the grid from the smallest value to the largest, then note which integer stands for zero.
+>
+> - $x_{\\min}, x_{\\max}$: the smallest and the largest value.
+> - $2^b - 1$: the number of steps between $2^b$ grid points.
+> - $z$: the zero-point, the integer that means "exactly 0".
+> - Example with 2 bits and values from $-1$ to $2$: $s = 3/3 = 1$ and $z = 1$. The integers 0, 1, 2, 3 stand for $-1, 0, 1, 2$.
+
 $$
 q = \\operatorname{clamp}\\big(\\operatorname{round}(x/s) + z,\\ 0,\\ 2^b - 1\\big), \\qquad \\hat{x} = s\\,(q - z)
 $$
+
+> **In words.** This is the same rounding as in lesson 1, with a shift by $z$. To get the value back, undo the shift first and then the scale.
+>
+> - $q$: the stored integer, from 0 to $2^b - 1$.
+> - $\\hat{x}$: the value you get back.
+> - Example, continued with $x = 1.2$: $q = 1 + 1 = 2$, so $\\hat{x} = 1 \\cdot (2 - 1) = 1$.
 
 The range is extended to include 0 when needed, so that real zero is represented **exactly**. That matters because zeros are everywhere: padding, masks and inactive units.
 
@@ -1753,6 +2192,13 @@ Consider a product of a quantized weight and activation:
 $$
 s_w(q_w - z_w)\\cdot s_a(q_a - z_a)
 $$
+
+> **In words.** Turn both stored integers back into real numbers, then multiply them.
+>
+> - The small $w$ marks the **weight**, and the small $a$ marks the **activation**. Each has its own scale and zero-point.
+> - $s_w(q_w - z_w)$: the weight as a real number.
+> - $s_a(q_a - z_a)$: the activation as a real number.
+> - Multiplied out, the brackets give $q_w q_a - q_w z_a - z_w q_a + z_w z_a$.
 
 Expanding gives four terms. If $z_w = 0$, two of them vanish, including the only one that depends on the input at run time and on $z_w$. So a common choice is **symmetric weights and affine activations**.
 
@@ -1800,6 +2246,12 @@ Scales take space too. If each group of $g$ weights has a scale stored with $b_s
 $$
 \\text{bits per weight} = b + \\frac{b_s}{g}
 $$
+
+> **In words.** Each weight pays for its own bits, plus its share of the scale it uses together with the group.
+>
+> - $b$: the bits used for one weight.
+> - $b_s$: the bits used for one scale.
+> - $g$: how many weights share that scale.
 
 For 4-bit weights with 16-bit scales and groups of 32: $4 + 16/32 = 4.5$ bits.
 
@@ -1886,6 +2338,12 @@ $$
 \\text{Var}_\\infty = \\varepsilon^2(1 + \\alpha^2 + \\alpha^4 + \\dots) = \\frac{\\varepsilon^2}{1 - \\alpha^2}
 $$
 
+> **In words.** The newest error counts in full, the one before it a little less, and so on. The sum of all of them settles at a limit.
+>
+> - $\\text{Var}_\\infty$: the variance of the total error after very many steps.
+> - $\\varepsilon^2$: the variance of the error added in one step, with the Greek letter "epsilon".
+> - $\\alpha^2$: how much of that variance is left after one more step. Multiplying a number by $\\alpha$ multiplies its variance by $\\alpha^2$.
+
 - With $\\alpha = 0.9$, errors settle at about $5.3\\,\\varepsilon^2$.
 - With $\\alpha = 1$, the sum has no limit: errors grow with the number of steps.
 
@@ -1898,6 +2356,13 @@ Sharing means that a quantized core saves memory once and applies its error in e
 $$
 \\text{total error} \\le \\varepsilon(1 + \\rho + \\rho^2 + \\dots) = \\frac{\\varepsilon}{1 - \\rho}
 $$
+
+> **In words.** Each loop adds a new error and shrinks all the older ones, so the total stays below a limit.
+>
+> - $\\le$: "is at most". This is the worst case.
+> - $\\varepsilon$: the largest error that a single loop can add.
+> - $\\rho$: how much one loop shrinks a difference, below 1, the Greek letter "rho".
+> - Example with $\\rho = 0.5$: the total is never more than $2\\varepsilon$, however many loops you run.
 
 A contractive loop keeps the error bounded. If $\\rho \\ge 1$, the bound grows with $R$. So test a quantized looped model at the **largest** loop count you will use, not only at the default.
 
@@ -1983,6 +2448,13 @@ $$
 2 \\cdot 12 \\cdot 2 \\cdot 256 \\cdot 2 = 24{,}576 \\text{ bytes per token}
 $$
 
+> **In words.** This is the cache formula from module 2 for a single token, with this model's numbers.
+>
+> - The first $2$: K and V.
+> - $12$: the attention layers. The linear layers have no KV cache.
+> - $2 \\cdot 256$: two KV heads with 256 numbers each.
+> - The last $2$: two bytes for each 16-bit number.
+
 At the full 262,144 tokens this is exactly **6 GiB**.
 
 **If all 48 layers were attention**, it would be 24 GiB.
@@ -2012,11 +2484,30 @@ $$
 S_t = (I - \\beta_t k_t k_t^\\top)\\,\\operatorname{Diag}(\\alpha_t)\\,S_{t-1} + \\beta_t k_t v_t^\\top, \\qquad o_t = S_t^\\top q_t
 $$
 
+> @shapes $S_t$ 3x2 m | d_k \\times d_v ; = ; $I - \\beta_t k_t k_t^\\top$ 3x3 k | d_k \\times d_k ; × ; $\\operatorname{Diag}(\\alpha_t)$ 3x3 s@diag | d_k \\times d_k ; × ; $S_{t-1}$ 3x2 m | d_k \\times d_v ; + ; $\\beta_t k_t$ 3x1 k | d_k \\times 1 ; × ; $v_t^\\top$ 1x2 v | 1 \\times d_v
+>
+> **In words.** Fade the old memory, erase along the key, and add the new item. To read, turn the memory on its side and multiply by the query.
+>
+> - $S_t$: the memory. It has one row for each number in a key.
+> - $\\operatorname{Diag}(\\alpha_t)$: a matrix with the numbers of $\\alpha_t$ on the diagonal (dark) and 0 elsewhere. Multiplying by it scales each row of the memory by its own number.
+> - $\\beta_t$: the write strength.
+> - $k_t v_t^\\top$: the new item, the key linked to its value.
+> - $o_t$: the answer for the query $q_t$.
+
 Put it beside the Gated DeltaNet of module 5:
 
 $$
 S_t = \\alpha_t\\,S_{t-1}\\,(I - \\beta_t k_t k_t^\\top) + \\beta_t v_t k_t^\\top, \\qquad o_t = S_t q_t
 $$
+
+> @shapes $S_t$ 2x3 m | d_v \\times d_k ; = ; $\\alpha_t\\,\\cdot$ ; $S_{t-1}$ 2x3 m | d_v \\times d_k ; × ; $I - \\beta_t k_t k_t^\\top$ 3x3 k | d_k \\times d_k ; + ; $\\beta_t v_t$ 2x1 v | d_v \\times 1 ; × ; $k_t^\\top$ 1x3 k | 1 \\times d_k
+>
+> **In words.** These are the same steps as in module 5. Compare the sizes of the grids with the picture above.
+>
+> - $S_t$: the memory, here with one *column* for each number in a key.
+> - $\\alpha_t$: a single number for the whole memory.
+> - $\\beta_t$: the write strength.
+> - $o_t = S_t q_t$: the read, with no transpose.
 
 ## Step 1: remove differences of notation
 
@@ -2074,6 +2565,14 @@ The cache formula is a product, so independent savings multiply:
 $$
 2 \\times \\underbrace{L_{attn}}_{\\text{hybrid}} \\times \\underbrace{h_{kv}}_{\\text{GQA}} \\times d_{head} \\times T \\times \\underbrace{\\text{bytes}}_{\\text{quantization}}
 $$
+
+> **In words.** This is the cache formula from module 2 again. The words under the braces name the technique that makes each factor smaller.
+>
+> - $L_{attn}$: the number of layers that use attention.
+> - $h_{kv}$: the number of KV heads in each of those layers.
+> - $d_{head}$: how many numbers are in one key or one value.
+> - $T$: the number of tokens in the context.
+> - Bytes: the size of one stored number.
 
 A 3:1 hybrid (÷4), GQA from 32 to 8 heads (÷4) and a 4-bit cache instead of 16-bit (÷4) together give a cache **64 times smaller**. The *quality* losses do not combine so predictably, so you have to test the combination and not only the parts.
 
@@ -2153,7 +2652,7 @@ If one of them is shaky, go back to that lesson and use its lab again. The pract
 `}),Ct=Object.assign({"../content/ko/m1.md":`# Attention
 token이 다른 token에서 정보를 모으는 방법을 가중 평균 하나씩 살펴봅니다.
 
-=== m1-l1 | soft lookup으로 보는 attention | 25
+=== m1-l1 | soft lookup으로 보는 attention | 30
 Python dictionary는 **hard lookup**을 합니다. key가 어떤 항목과 정확히 일치하지 않으면 아무것도 얻지 못합니다. attention은 **soft lookup**을 합니다. query를 모든 key와 비교하고, 각 key가 얼마나 잘 맞는지에 따라 가중치를 주어 모든 value를 섞은 결과를 돌려줍니다.
 
 세 가지 역할이 있습니다.
@@ -2172,15 +2671,53 @@ Python dictionary는 **hard lookup**을 합니다. key가 어떤 항목과 정�
 2. query의 방향은 그대로 두고 길이만 늘려 보세요. *방향*이 바뀌지 않았는데도 weight가 더 뾰족해집니다.
 3. 체크박스로 token 하나를 숨겨 보세요. 남은 weight의 합은 여전히 1입니다.
 
+## 기호
+
+위의 실습은 작은 계산 세 가지를 했습니다. 이것을 글로 적으려면 이름이 필요합니다. query, key, value는 모두 숫자를 짧게 한 줄로 늘어놓은 것이며, 이런 줄을 **벡터**라고 합니다.
+
+| 기호 | 뜻 | 아래 그림에서는 |
+|---|---|---|
+| $T$ | 읽을 수 있는 token의 개수 | 3 |
+| $i$ | 지금 보고 있는 token의 번호 | 1 = cat, 2 = sat, 3 = mat |
+| $q$ | **query**: 찾고 있는 것 | 주황색 행 |
+| $k_i$ | token $i$의 **key**: 자신에 대해 알리는 것 | 파란색 표의 $i$번째 행 |
+| $v_i$ | token $i$의 **value**: 건네주는 것 | 초록색 표의 $i$번째 행 |
+| $d_k$ | $q$와 각 key에 들어 있는 숫자의 개수 | 4 |
+| $s_i$ | token $i$의 **score**: key가 얼마나 잘 맞는지 | token마다 숫자 하나 |
+| $a_i$ | token $i$의 **weight**: 전체 attention에서 차지하는 몫 | token마다 0과 1 사이의 숫자 하나 |
+| $o$ | **출력**: 섞은 결과 | 마지막 초록색 행 |
+
+$k_i$처럼 작은 글자는 행 하나입니다. 큰 글자 $K$는 모든 key를 위아래로 쌓은 것이며, 이것을 **행렬**이라고 합니다.
+
+실제 계산은 다음 세 가지 표기가 맡습니다.
+
+- $q \\cdot k_i$는 **dot product**입니다. 같은 자리의 숫자끼리 곱한 뒤 모두 더합니다. 두 행이 같은 방향을 가리킬수록 커집니다.
+- $\\sum_i$는 "모든 token에 대해 더하라"는 뜻입니다.
+- $e^{s}$는 어떤 숫자든 양수로 바꾸며, score가 클수록 훨씬 빠르게 커집니다.
+
+## 같은 내용을 그림으로
+
+token을 하나 골라 그 행을 세 단계에 걸쳐 따라가 보세요. 한 행은 직접 손으로 계산해 확인해 보세요.
+
+@lab equation
+
 ## 수식
 
-query $q$ 하나와 token $i = 1 \\dots T$에 대해 다음과 같습니다.
+이제 같은 세 단계를 기호로 적습니다. 모든 token $i = 1 \\dots T$에 대해 다음과 같습니다.
 
 $$
-s_i = \\frac{q \\cdot k_i}{\\sqrt{d_k}}, \\qquad a_i = \\frac{e^{s_i}}{\\sum_j e^{s_j}}, \\qquad o = \\sum_i a_i v_i
+\\begin{aligned}
+\\text{(1)} \\quad s_i &= \\frac{q \\cdot k_i}{\\sqrt{d_k}} \\\\[6pt]
+\\text{(2)} \\quad a_i &= \\frac{e^{s_i}}{\\sum_j e^{s_j}} \\\\[6pt]
+\\text{(3)} \\quad o &= \\sum_i a_i v_i
+\\end{aligned}
 $$
 
-왼쪽에서 오른쪽으로 **score 계산**, **정규화**, **섞기** 순서로 읽으면 됩니다. score는 어떤 실수든 될 수 있습니다. softmax는 score를 합이 1인 양수 weight로 바꿉니다. 출력은 value의 가중 평균이므로, head가 하나일 때는 value들이 이루는 영역 밖으로 절대 나갈 수 없습니다.
+1. **Score 계산.** query를 $i$번째 key와 비교합니다. $\\sqrt{d_k}$로 나누면 숫자가 너무 커지지 않습니다. 이것이 왜 중요한지는 다음 레슨에서 살펴봅니다.
+2. **정규화.** 이 token의 $e^{s_i}$를 모든 token의 합으로 나눕니다. $j$도 token의 번호를 셉니다. $i$를 이미 쓰고 있어서 다른 글자를 쓴 것입니다. 이 단계를 **softmax**라고 합니다.
+3. **섞기.** 각 value에서 $a_i$만큼의 몫을 가져와 모두 더합니다.
+
+score는 어떤 실수든 될 수 있습니다. softmax는 score를 합이 1인 양수 weight로 바꿉니다. 출력은 value의 가중 평균이므로, head가 하나일 때는 value들이 이루는 영역 밖으로 절대 나갈 수 없습니다.
 
 ## 작은 계산 예
 
@@ -2218,6 +2755,13 @@ $$
 \\operatorname{Var}(q \\cdot k) = d_k \\quad\\Rightarrow\\quad \\text{typical size of } q \\cdot k \\approx \\sqrt{d_k}
 $$
 
+> **말로 풀면.** query와 key가 길수록 score가 더 넓게 퍼집니다. 숫자의 개수가 4배가 되면 score의 일반적인 크기는 2배가 됩니다.
+>
+> - $\\operatorname{Var}(\\cdot)$: **variance**, 곧 평균에서 떨어진 거리의 제곱을 평균한 값입니다. 제곱근을 구하면 일반적인 크기가 됩니다.
+> - $q \\cdot k$: dot product이며, scaling하기 전의 score 하나입니다.
+> - $d_k$: $q$와 $k$에 각각 들어 있는 숫자의 개수입니다.
+> - $\\Rightarrow$는 "따라서", $\\approx$는 "대략 같다"라는 뜻입니다.
+
 $d_k = 256$이면 score는 보통 $\\pm 16$ 정도입니다. 16만큼 차이 나는 두 score의 weight 비율은 $e^{16}$, 즉 약 9백만 대 1입니다. $\\sqrt{d_k}$로 나누면 퍼진 정도가 다시 1 정도로 돌아옵니다.
 
 ## 한쪽으로 쏠린 softmax는 왜 문제일까요?
@@ -2227,6 +2771,13 @@ softmax의 도함수는 다음과 같습니다.
 $$
 \\frac{\\partial a_i}{\\partial s_j} = a_i(\\delta_{ij} - a_j)
 $$
+
+> **말로 풀면.** score $j$를 조금 움직였을 때 weight $i$가 얼마나 움직이는지를 나타냅니다.
+>
+> - $\\frac{\\partial a_i}{\\partial s_j}$: 다른 값은 그대로 두고 $s_j$를 아주 조금 바꿨을 때 $a_i$가 변하는 정도입니다.
+> - $a_i, a_j$: token $i$와 $j$의 attention weight입니다.
+> - $\\delta_{ij}$: $i$와 $j$가 같은 token이면 1, 아니면 0입니다.
+> - weight가 $[0.7, 0.3]$인 예: 첫 번째 score를 올리면 첫 번째 weight는 $0.7 \\cdot (1 - 0.7) = 0.21$의 비율로 올라가고, 두 번째 weight는 같은 비율로 내려갑니다.
 
 weight 하나가 거의 1이고 나머지가 거의 0이면 이 값들은 모두 0에 가깝습니다. layer가 확신에 차서 틀렸을 수도 있고 확신에 차서 맞았을 수도 있지만, 어느 쪽이든 weight를 거쳐 되돌아가는 gradient는 거의 없습니다. 모델이 판단을 바꾸기 어렵습니다.
 
@@ -2256,6 +2807,18 @@ shape가 $(T, d)$인 $X$에서 시작합니다. token마다 행이 하나씩 있
 $$
 Q = XW_Q, \\quad K = XW_K, \\quad V = XW_V, \\qquad \\text{Attn}(X) = \\operatorname{softmax}\\!\\left(\\frac{QK^\\top}{\\sqrt{d_k}}\\right)V
 $$
+
+> @shapes $X$ 4x5 x@r2 | T \\times d ; × ; $W_Q$ 5x3 q | d \\times d_k ; = ; $Q$ 4x3 q@r2 | T \\times d_k
+> @shapes $Q$ 4x3 q@r2 | T \\times d_k ; × ; $K^\\top$ 3x4 k | d_k \\times T ; = ; $QK^\\top$ 4x4 s@r2 | T \\times T
+> @shapes $A$ 4x4 s@r2 | T \\times T ; × ; $V$ 4x2 v | T \\times d_v ; = ; $\\text{Attn}(X)$ 4x2 v@r2 | T \\times d_v
+>
+> **말로 풀면.** 레슨 1의 세 단계를 모든 token에 대해 한꺼번에 계산한 것입니다. 진한 행이 token 하나이며, 그 token의 query, score, weight, 출력을 차례로 보여 줍니다.
+>
+> - $X$: 입력입니다. token $T$개마다 숫자 $d$개로 된 행이 하나씩 있습니다.
+> - $W_Q, W_K, W_V$: 각 token의 행을 query, key, value로 바꾸는, 학습되는 행렬입니다.
+> - $Q, K, V$: 모든 query, key, value를 모은 것이며 token마다 행이 하나씩 있습니다.
+> - $K^\\top$: $K$를 옆으로 눕힌 것(**transpose**)입니다. 그래서 각 key가 열이 됩니다. $Q$의 행 하나와 $K^\\top$의 열 하나를 곱하면 dot product 하나가 나옵니다.
+> - $A$: attention weight입니다. $QK^\\top$를 $\\sqrt{d_k}$로 나누고 행마다 softmax를 적용한 것입니다.
 
 attention 버그는 대부분 shape 버그이므로 shape를 따라가 보세요.
 
@@ -2342,6 +2905,18 @@ $$
 d_{\\text{head}} = \\frac{d}{h}, \\qquad \\text{MHA}(X) = \\operatorname{Concat}(o_1, \\dots, o_h)\\,W_O
 $$
 
+> @shapes $o_1$ 4x2 q | T \\times d_{\\text{head}} ; , ; $o_2$ 4x2 k | T \\times d_{\\text{head}} ; = ; $\\operatorname{Concat}$ 4x4 x | T \\times d
+> @shapes $\\operatorname{Concat}$ 4x4 x | T \\times d ; × ; $W_O$ 4x4 s | d \\times d ; = ; $\\text{MHA}(X)$ 4x4 v | T \\times d
+>
+> **말로 풀면.** width를 같은 크기로 나누고, head마다 자기 몫에서 attention을 계산한 뒤, 결과를 나란히 놓고 섞습니다. 그림에는 head가 $h = 2$개 있습니다.
+>
+> - $d$: 모델의 width, 곧 각 token의 행 길이입니다.
+> - $h$: head의 개수입니다.
+> - $d_{\\text{head}}$: head 하나 안에서 쓰는 query, key, value의 길이입니다.
+> - $o_1, \\dots, o_h$: 각 head의 출력입니다.
+> - $\\operatorname{Concat}$: 출력들을 열 방향으로 나란히 붙이는 것입니다.
+> - $W_O$: head들을 섞는, 학습되는 행렬입니다.
+
 각 head는 더 작은 공간에서 일하므로 전체 계산량은 전체 width를 쓰는 head 하나와 거의 같습니다. 마지막의 $W_O$는 중요합니다. concatenation은 head의 출력을 나란히 놓기만 하고, $W_O$가 있어야 그 출력들이 섞일 수 있습니다.
 
 \`\`\`python
@@ -2362,6 +2937,13 @@ bias가 없고 $d_k = d_v = d/h$이면 네 행렬 $W_Q, W_K, W_V, W_O$는 각각
 $$
 \\text{params} = 4d^2
 $$
+
+> @shapes $W_Q$ 4x4 q | d \\times d ; , ; $W_K$ 4x4 k | d \\times d ; , ; $W_V$ 4x4 v | d \\times d ; , ; $W_O$ 4x4 s | d \\times d
+>
+> **말로 풀면.** 행과 열이 각각 $d$개인 정사각형 행렬이 4개 있습니다.
+>
+> - $\\text{params}$: layer에서 학습되는 숫자의 개수입니다.
+> - $d$: 모델의 width입니다. 이 값을 두 배로 늘리면 개수는 네 배가 됩니다.
 
 head 수는 식에 나타나지 않습니다. head 수를 늘려도 parameter는 늘지 않습니다.
 
@@ -2396,6 +2978,15 @@ $$
 x \\leftarrow x + \\text{Attn}(\\text{Norm}(x)), \\qquad x \\leftarrow x + \\text{FFN}(\\text{Norm}(x))
 $$
 
+> @shapes $x$ 4x5 x | T \\times d ; + ; $\\text{Attn}(\\text{Norm}(x))$ 4x5 v | T \\times d ; = ; $x$ 4x5 x | T \\times d
+>
+> **말로 풀면.** 새로운 $x$는 이전 $x$에 sublayer가 계산한 결과를 더한 것입니다. 이 과정이 두 번 일어납니다. 한 번은 attention, 한 번은 feed-forward network입니다.
+>
+> - $x$: token마다 숫자 $d$개로 된 행입니다. shape가 변하지 않으므로 언제든 결과를 더할 수 있습니다.
+> - $\\leftarrow$: "이렇게 바뀐다"는 뜻입니다. 왼쪽을 오른쪽 값으로 바꿉니다.
+> - $\\text{Norm}$: 각 행을 일정한 크기로 맞춥니다.
+> - $\\text{Attn}$과 $\\text{FFN}$: attention과 feed-forward network입니다.
+
 **컨베이어 벨트**를 떠올리면 이해하기 쉽습니다. 각 token의 벡터 $x$가 벨트(*residual stream*)를 타고 이동합니다. 모든 sublayer는 벨트를 읽고, 무언가를 계산하고, 그 결과를 벨트에 *더합니다*. layer가 기존 내용을 상쇄하도록 학습하지 않는 한 아무것도 대체되지 않습니다.
 
 ## 각 부분이 있는 이유
@@ -2408,11 +2999,28 @@ $$
 \\text{RMSNorm}(x) = g \\odot \\frac{x}{\\sqrt{\\frac{1}{d}\\sum_i x_i^2}}
 $$
 
+> **말로 풀면.** 벡터의 모든 숫자를 그 벡터의 일반적인 크기로 나눈 뒤, 학습된 gain으로 자리마다 크기를 다시 조절합니다.
+>
+> - $x_i$: token 하나의 벡터에서 $i$번째 숫자입니다. 여기서 $i$는 token이 아니라 feature를 셉니다.
+> - $\\sqrt{\\frac{1}{d}\\sum_i x_i^2}$: **root mean square**입니다. 숫자 $d$개를 제곱하고, 평균을 낸 뒤, 제곱근을 구합니다.
+> - $g$: 학습되는 gain이며 feature마다 하나씩 있습니다.
+> - $\\odot$: 같은 자리끼리 곱하기만 하고 더하지는 않습니다.
+> - $x = (3, 4)$이고 gain이 모두 1인 예: root mean square는 $\\sqrt{(9 + 16)/2} \\approx 3.54$이므로 결과는 약 $(0.85, 1.13)$입니다.
+
 **Feed-forward network.** 똑같은 작은 MLP를 모든 token에 따로 적용합니다. 고전적인 형태는 $4d$로 넓혔다가 원래 크기로 돌아옵니다.
 
 $$
 \\text{FFN}(x) = W_2\\,\\sigma(W_1 x), \\qquad \\text{params} \\approx 2 \\cdot d \\cdot 4d = 8d^2
 $$
+
+> @shapes $W_1$ 8x2 s | 4d \\times d ; × ; $x$ 2x1 x | d \\times 1 ; = ; $W_1 x$ 8x1 x | 4d \\times 1
+> @shapes $W_2$ 2x8 s | d \\times 4d ; × ; $\\sigma(W_1 x)$ 8x1 x | 4d \\times 1 ; = ; $\\text{FFN}(x)$ 2x1 v | d \\times 1
+>
+> **말로 풀면.** 벡터를 네 배 길이로 늘리고, 비선형 함수로 구부린 뒤, 다시 원래 길이로 줄입니다.
+>
+> - $x$: token 하나의 벡터이며, 여기서는 숫자 $d$개로 된 열로 적었습니다.
+> - $W_1, W_2$: 학습되는 두 행렬입니다. 각각 숫자가 $d \\cdot 4d$개이며, parameter 수는 여기에서 나옵니다.
+> - $\\sigma$: ReLU나 GELU 같은 간단한 비선형 함수이며 숫자마다 따로 적용합니다.
 
 attention의 $4d^2$와 비교해 보세요. 고전적인 block에서는 parameter의 약 3분의 2가 FFN에 있습니다.
 
@@ -2486,6 +3094,14 @@ $$
 \\mathcal{L} = -\\frac{1}{T-1}\\sum_{t=1}^{T-1} \\log p(x_{t+1} \\mid x_{1..t})
 $$
 
+> **말로 풀면.** 모든 position에서, 실제로 다음에 온 token에 모델이 준 확률을 봅니다. 그 확률의 log에 마이너스를 붙이고 position 전체에 대해 평균을 냅니다.
+>
+> - $\\mathcal{L}$: **loss**이며, training이 줄이려고 하는 숫자 하나입니다.
+> - $T$: token의 개수입니다. 마지막 token 뒤에는 아무것도 없으므로 예측은 $T-1$개입니다.
+> - $x_{1..t}$: 모델이 지금까지 본 token들이고, $x_{t+1}$은 실제로 다음에 오는 token입니다.
+> - $p(\\cdot \\mid \\cdot)$: 세로선 오른쪽이 주어졌을 때 왼쪽이 나올 확률입니다.
+> - $-\\log p$: 벌점입니다. $p = 1$이면 0, $p = 0.5$이면 약 0.69, $p = 0.01$이면 약 4.6입니다.
+
 **Perplexity**는 $e^{\\mathcal{L}}$입니다. perplexity가 8이라는 것은 모델이 평균적으로, 확률이 같은 token 8개 중에서 고르는 것만큼 불확실하다는 뜻입니다.
 
 ## 누구나 한 번은 겪는 off-by-one
@@ -2518,6 +3134,15 @@ cross-attention에서는 역할이 두 sequence로 나뉩니다.
 $$
 Q = X_{\\text{dec}}W_Q, \\qquad K = X_{\\text{enc}}W_K, \\qquad V = X_{\\text{enc}}W_V
 $$
+
+> @shapes $Q$ 3x3 q@r2 | T \\times d_k ; × ; $K^\\top$ 3x5 k | d_k \\times S ; = ; $QK^\\top$ 3x5 s@r2 | T \\times S
+>
+> **말로 풀면.** 보통의 attention과 같습니다. 다만 질문은 한 sequence에서, 답은 다른 sequence에서 나옵니다.
+>
+> - $X_{\\text{dec}}$: decoder의 token 벡터이며, target token $T$개마다 행이 하나씩 있습니다.
+> - $X_{\\text{enc}}$: encoder의 출력이며, source token $S$개마다 행이 하나씩 있습니다.
+> - $W_Q, W_K, W_V$: 학습되는 행렬이며 self-attention에서와 역할이 같습니다.
+> - 진한 행은 target token 하나의 것입니다. source token마다 score가 하나씩 있습니다.
 
 decoder가 묻고 encoder가 답합니다. target에 token이 $T$개, source에 $S$개 있으면 score 행렬은 $T \\times S$ 직사각형입니다. source 전체를 이미 알고 있으므로 causal mask는 없습니다. source의 padding은 여전히 mask로 가립니다.
 
@@ -2578,11 +3203,29 @@ $$
 \\text{bytes} = 2 \\times L \\times h_{kv} \\times d_{head} \\times T \\times B \\times \\text{bytes per value}
 $$
 
+> @shapes $K$ 5x3 k | T \\times d_{head} ; , ; $V$ 5x3 v | T \\times d_{head}
+>
+> **말로 풀면.** 보관해야 하는 숫자를 모두 센 다음, 숫자 하나의 크기를 곱합니다. 그림은 KV head 하나가 sequence 하나에 대해 저장하는 내용입니다. token마다 두 표에 행이 하나씩 늘어납니다.
+>
+> - $L$: layer의 개수입니다. layer마다 cache가 따로 있습니다.
+> - $h_{kv}$: layer 하나에 있는 key-value head의 개수입니다.
+> - $d_{head}$: key 하나 또는 value 하나에 들어 있는 숫자의 개수입니다.
+> - $T$: 지금까지 저장한 token의 개수입니다.
+> - $B$: batch 크기, 곧 동시에 처리하는 sequence의 개수입니다.
+> - 값당 bytes: 16-bit 숫자는 2, 8-bit 숫자는 1입니다.
+
 맨 앞의 2는 K와 V를 뜻합니다. layer 32개, 크기가 128인 head 32개, 16-bit 값, 8,192 tokens를 넣어 봅시다.
 
 $$
 2 \\cdot 32 \\cdot 32 \\cdot 128 \\cdot 8192 \\cdot 2 = 4{,}294{,}967{,}296 \\text{ bytes} = 4 \\text{ GiB}
 $$
+
+> **말로 풀면.** 같은 공식에 숫자를 같은 순서로 넣은 것입니다.
+>
+> - $2 \\cdot 32 \\cdot 32$: K와 V, layer 32개, layer마다 head 32개입니다.
+> - $128 \\cdot 8192$: token마다 숫자 128개이고 token은 8,192개입니다.
+> - 마지막 $2$: 숫자 하나에 2 bytes입니다. batch 크기는 1이므로 생략했습니다.
+> - 1 GiB는 $1024^3$ bytes이며 약 $1.07 \\cdot 10^9$입니다.
 
 이것이 대화 **하나**에 필요한 양입니다.
 
@@ -2613,6 +3256,14 @@ $$
 \\text{Attn}(PX) = P\\,\\text{Attn}(X)
 $$
 
+> @shapes $P$ 3x3 s@perm | T \\times T ; × ; $X$ 3x4 x@r2 | T \\times d ; = ; $PX$ 3x4 x@r1 | T \\times d
+>
+> **말로 풀면.** token을 섞은 뒤 attention을 적용하든, attention을 적용한 뒤 결과를 섞든 똑같은 결과가 나옵니다.
+>
+> - $X$: 입력이며 token마다 행이 하나씩 있습니다.
+> - $P$: **permutation 행렬**입니다. 행과 열마다 1(진한 칸)이 하나씩만 있고 나머지는 0입니다. 이 행렬을 곱하면 행의 순서만 바뀝니다.
+> - $PX$: 같은 행들을 새로운 순서로 놓은 것입니다. 그림에서는 2번째 행이 맨 위로 올라갔습니다.
+
 이런 layer에게 "dog bites man"과 "man bites dog"는 똑같은 단어 묶음입니다. Causal mask를 쓰면 뒤쪽 token이 더 많은 token을 보므로 순서 정보가 조금 새어 들어오지만, 그것만으로는 약한 신호입니다.
 
 ## 첫 번째 답: position 벡터 더하기
@@ -2622,6 +3273,13 @@ $$
 $$
 x_t \\leftarrow x_t + p_t
 $$
+
+> @shapes $x_t$ 1x5 x | 1 \\times d ; + ; $p_t$ 1x5 q | 1 \\times d ; = ; $x_t$ 1x5 x | 1 \\times d
+>
+> **말로 풀면.** token의 벡터에 position의 벡터를 같은 자리끼리 더합니다.
+>
+> - $x_t$: position $t$에 있는 token의 embedding입니다. 그 token이 *무엇*인지를 나타냅니다.
+> - $p_t$: 길이가 같고 $t$에 따라서만 정해지는 벡터입니다. 그 token이 *어디*에 있는지를 나타냅니다.
 
 여기에는 속도가 서로 다른 sine과 cosine을 썼습니다. GPT-2와 BERT는 position마다 벡터를 하나씩 학습했습니다. 두 방식 모두 약점이 있습니다.
 
@@ -2636,6 +3294,14 @@ $$
 $$
 \\text{score}(m, n) = f(\\text{content}_m, \\text{content}_n, \\; m - n)
 $$
+
+> **말로 풀면.** score는 두 token이 무엇인지, 그리고 얼마나 떨어져 있는지에 따라 달라질 수 있지만, 글의 어느 위치에 있는지에 따라 달라지면 안 됩니다.
+>
+> - $m$: 묻는 token(query)의 position입니다.
+> - $n$: 읽히는 token(key)의 position입니다.
+> - $\\text{content}_m, \\text{content}_n$: 두 token의 내용입니다.
+> - $m - n$: 두 token 사이의 거리입니다.
+> - $f$: 어떤 함수입니다. 중요한 것은 이 함수에 무엇이 들어가느냐입니다.
 
 또한 추가 parameter가 필요 없고, 기존의 빠른 kernel을 그대로 쓸 수 있도록 일반적인 dot-product attention과 함께 동작하면 좋겠습니다. RoPE는 기하학적인 아이디어 하나로 이 모두를 해결합니다.
 
@@ -2663,11 +3329,27 @@ $$
 R(\\phi) = \\begin{pmatrix} \\cos\\phi & -\\sin\\phi \\\\ \\sin\\phi & \\cos\\phi \\end{pmatrix}
 $$
 
+> **말로 풀면.** 숫자 두 개로 된 벡터에 이 행렬을 곱하면 화살표가 각도 $\\phi$만큼 시계 반대 방향으로 돕니다. 길이는 그대로입니다.
+>
+> - $\\phi$: 각도이며 그리스 문자 "phi"입니다.
+> - $\\cos\\phi, \\sin\\phi$: 화살표 $(1, 0)$이 회전한 뒤에 도착하는 자리입니다. 이것이 첫 번째 열입니다.
+> - 두 번째 열은 화살표 $(0, 1)$이 도착하는 자리입니다.
+> - 예: $\\phi = 90°$이면 화살표 $(1, 0)$은 $(0, 1)$이 됩니다.
+
 Position $m$의 query는 $m\\theta$만큼, position $n$의 key는 $n\\theta$만큼 회전합니다.
 
 $$
 (R(m\\theta)\\,q)^\\top (R(n\\theta)\\,k) = q^\\top R(m\\theta)^\\top R(n\\theta)\\, k = q^\\top R\\big((n-m)\\theta\\big)\\, k
 $$
+
+> @shapes $q^\\top$ 1x2 q | 1 \\times 2 ; × ; $R\\big((n-m)\\theta\\big)$ 2x2 s | 2 \\times 2 ; × ; $k$ 2x1 k | 2 \\times 1 ; = ; $\\text{score}$ 1x1 s | 1 \\times 1
+>
+> **말로 풀면.** 두 벡터를 각자의 position만큼 돌려서 얻은 score는, key만 두 position의 차이만큼 돌려서 얻은 score와 같습니다.
+>
+> - $q, k$: query와 key이며 여기서는 숫자가 두 개씩 있습니다.
+> - $q^\\top k$: dot product $q \\cdot k$를 행과 열의 곱으로 적은 것입니다.
+> - $m, n$: query와 key의 position입니다.
+> - $\\theta$: position 하나마다 벡터가 도는 각도이며 그리스 문자 "theta"입니다.
 
 여기에는 두 가지 사실이 쓰입니다. Rotation의 transpose는 반대 방향의 rotation이고, rotation을 이어서 적용하면 각도가 더해집니다. 그래서 position $m$과 position $n$은 사라지고 $n - m$만 남습니다.
 
@@ -2701,6 +3383,16 @@ $$
 \\theta_i = \\text{base}^{-2i/d}, \\qquad i = 0, 1, \\dots, \\tfrac{d}{2} - 1
 $$
 
+> @shapes $q$ 1x8 q@pairs | 1 \\times d
+>
+> **말로 풀면.** 그림처럼 벡터를 숫자 두 개씩 묶어 쌍으로 나눕니다. 쌍마다 속도가 다르며, 뒤로 갈수록 느려집니다.
+>
+> - $d$: head의 크기입니다. 따라서 쌍은 $d/2$개입니다.
+> - $i$: 몇 번째 쌍인지를 0부터 셉니다. 여기서는 token을 세지 않습니다.
+> - $\\theta_i$: 쌍 $i$가 token 하나마다 도는 각도이며 단위는 radian입니다.
+> - $\\text{base}^{-2i/d}$: 지수가 음수이면 "1을 그 값으로 나눈다"는 뜻이므로 $1/\\text{base}^{2i/d}$과 같습니다.
+> - $d = 4$이고 base가 10,000인 예: $\\theta_0 = 1$, $\\theta_1 = 0.01$입니다.
+
 Base로는 보통 10,000을 씁니다. 쌍 0은 token마다 1 radian씩 돕니다. 마지막 쌍은 token마다 약 $1/10{,}000$ radian씩 돕니다.
 
 @lab ropeFreq
@@ -2718,6 +3410,13 @@ $$
 \\text{score}(m,n) = \\sum_{i=0}^{d/2-1} q_{(i)}^\\top R\\big((n-m)\\theta_i\\big)\\,k_{(i)}
 $$
 
+> **말로 풀면.** 쌍마다 2차원 score를 따로 계산한 다음 모두 더합니다.
+>
+> - $q_{(i)}, k_{(i)}$: query와 key에서 쌍 $i$에 속하는 숫자 두 개입니다.
+> - $n - m$: 두 token 사이의 간격입니다.
+> - $R\\big((n-m)\\theta_i\\big)$: 그 간격에 해당하는 rotation이며, 쌍 $i$의 속도로 돕니다.
+> - $\\sum_{i=0}^{d/2-1}$: 첫 번째 쌍부터 마지막 쌍까지 모두 더하라는 뜻입니다.
+
 $q$와 $k$가 같고 각 쌍의 에너지가 같으면 이 값은 $\\sum_i \\cos((n-m)\\theta_i)$에 비례합니다. 합은 간격 0에서 가장 크고 거리가 멀어질수록 줄어듭니다. 다만 빠른 쌍들이 서로 어긋나기 때문에 고르게 줄어들지는 않습니다. 그 결과 가까운 token을 약하게 선호하는 성질이 기본으로 들어 있습니다. 각 쌍에 무엇을 넣을지는 모델이 학습하므로, 모델은 이 성질을 이용할 수도 있고 무시할 수도 있습니다.
 
 ## Wavelength
@@ -2727,6 +3426,12 @@ $q$와 $k$가 같고 각 쌍의 에너지가 같으면 이 값은 $\\sum_i \\cos
 $$
 \\lambda_i = \\frac{2\\pi}{\\theta_i} = 2\\pi \\cdot \\text{base}^{2i/d}
 $$
+
+> **말로 풀면.** 한 바퀴의 각도를 token 하나마다 도는 각도로 나누면, 제자리로 돌아오는 데 걸리는 token 수가 나옵니다.
+>
+> - $\\lambda_i$: 쌍 $i$의 wavelength이며 단위는 token입니다. 그리스 문자 "lambda"입니다.
+> - $2\\pi$: radian으로 나타낸 한 바퀴이며 약 6.28입니다.
+> - $\\theta_i$: 쌍 $i$가 token 하나마다 도는 각도입니다.
 
 쌍 0은 6.28 tokens마다 반복됩니다. Base가 10,000이면 가장 느린 쌍들의 wavelength는 $2\\pi \\cdot 10{,}000 \\approx 62{,}832$ tokens에 가까워집니다.
 
@@ -2742,6 +3447,13 @@ $$
 $$
 \\begin{pmatrix} x_1' \\\\ x_2' \\end{pmatrix} = \\begin{pmatrix} x_1\\cos\\phi - x_2\\sin\\phi \\\\ x_1\\sin\\phi + x_2\\cos\\phi \\end{pmatrix}
 $$
+
+> **말로 풀면.** 새로운 숫자는 각각 이전 숫자 두 개를 섞은 것입니다. rotation 행렬의 곱을 풀어 쓴 것일 뿐입니다.
+>
+> - $x_1, x_2$: 회전하기 전 한 쌍의 숫자 두 개입니다.
+> - $x_1', x_2'$: 회전한 뒤의 같은 쌍입니다. 작은 표시는 "새로운 값"이라는 뜻입니다.
+> - $\\phi$: 각도이며, token의 position에 이 쌍의 속도를 곱한 값입니다.
+> - 예: $\\phi = 90°$이면 쌍 $(x_1, x_2)$는 $(-x_2, x_1)$이 됩니다.
 
 \`\`\`python
 def rope_cache(T, d_head, base=10000.0, start=0):
@@ -2791,6 +3503,13 @@ RoPE는 어떤 position에서도 정의됩니다. 그런데 왜 4,096 tokens로 
 $$
 m \\rightarrow m / s, \\qquad s = \\frac{L_{\\text{new}}}{L_{\\text{train}}}
 $$
+
+> **말로 풀면.** token들이 실제보다 더 가까이 붙어 있는 것처럼 다룹니다. 그러면 가장 긴 입력도 모델이 본 적 있는 길이로 보입니다.
+>
+> - $m$: token의 position입니다.
+> - $s$: 늘리는 배율, 곧 새 범위가 몇 배 더 긴지입니다.
+> - $L_{\\text{new}}, L_{\\text{train}}$: 원하는 길이와 training에 쓴 길이입니다.
+> - 예: 4,096 tokens에서 16,384 tokens로 늘리면 $s = 4$이므로 position 8,000을 position 2,000으로 다룹니다.
 
 이제 모든 각도가 학습한 범위 안에 있습니다. 단점은 빠른 쌍도 함께 느려져 이웃한 token을 구분하기가 더 어려워진다는 것입니다.
 
@@ -2861,6 +3580,16 @@ $$
 O = (QK^\\top)\\,V = Q\\,(K^\\top V)
 $$
 
+> @shapes $Q$ 5x2 q | T \\times d ; × ; $K^\\top$ 2x5 k | d \\times T ; = ; $QK^\\top$ 5x5 s | T \\times T
+> @shapes $K^\\top$ 2x5 k | d \\times T ; × ; $V$ 5x2 v | T \\times d ; = ; $K^\\top V$ 2x2 m | d \\times d
+>
+> **말로 풀면.** 어느 순서로 계산해도 답은 같습니다. 첫 번째 순서는 token 쌍마다 칸이 하나씩 있는 큰 표를 만듭니다. 두 번째 순서는 글이 길어져도 커지지 않는 작은 표를 만듭니다.
+>
+> - $O$: 출력이며 token마다 행이 하나씩 있습니다.
+> - $Q, K, V$: query, key, value이며 token마다 행이 하나씩 있습니다.
+> - $T$: token의 개수이고, $d$는 각 query, key, value의 길이입니다.
+> - 괄호는 어느 곱을 먼저 계산하는지 나타냅니다. $\\sqrt{d_k}$로 나누는 scaling은 여기서 생략했습니다.
+
 | 순서 | 중간 결과 | 비용 |
 |---|---|---|
 | $(QK^\\top)V$ | $T \\times T$ | $O(T^2 d)$ |
@@ -2876,11 +3605,24 @@ $$
 \\text{sim}(q, k) = \\phi(q)^\\top \\phi(k)
 $$
 
+> **말로 풀면.** 먼저 query와 key를 따로따로 바꾼 다음, 그 결과로 평범한 dot product를 계산합니다.
+>
+> - $\\text{sim}(q, k)$: 둘이 얼마나 비슷한지를 나타냅니다. softmax attention의 $e^{q \\cdot k}$ 자리에 들어갑니다.
+> - $\\phi(q), \\phi(k)$: 바꾼 뒤의 query와 key입니다. 여기서 $\\phi$는 module 3의 각도가 아니라 함수입니다.
+> - $\\phi(q)^\\top \\phi(k)$: 행과 열의 곱이며 숫자 하나입니다.
+
 여기서 $\\phi$는 각 벡터에 따로 적용하는 feature map입니다. Katharopoulos et al. (2020)은 항상 양수인 $\\phi(x) = \\text{elu}(x) + 1$을 썼습니다. Normalization을 유지하면 출력은 다음과 같습니다.
 
 $$
 o_t = \\frac{\\sum_{i \\le t} v_i\\,\\big(\\phi(k_i)^\\top \\phi(q_t)\\big)}{\\sum_{i \\le t} \\phi(k_i)^\\top \\phi(q_t)}
 $$
+
+> **말로 풀면.** 레슨 1과 마찬가지로 value의 가중 평균입니다. 비슷한 정도를 재는 방법만 새롭습니다.
+>
+> - $o_t$: token $t$의 출력입니다.
+> - $\\sum_{i \\le t}$: token $t$와 그 앞의 모든 token에 대해 더하고, 뒤의 token은 더하지 않습니다.
+> - 분자: 각 value $v_i$에, 그 key와 query $q_t$가 비슷한 정도를 곱한 값입니다.
+> - 분모: 비슷한 정도를 모두 더한 값입니다. 그래서 weight의 합이 1이 됩니다.
 
 DeltaNet 계열을 비롯한 이후의 여러 모델은 분모를 없애고 다른 방식으로 normalization을 합니다.
 
@@ -2907,6 +3649,16 @@ $$
 S_t = S_{t-1} + v_t k_t^\\top, \\qquad o_t = S_t\\, q_t
 $$
 
+> @shapes $S_t$ 2x3 m | d_v \\times d_k ; = ; $S_{t-1}$ 2x3 m | d_v \\times d_k ; + ; $v_t$ 2x1 v | d_v \\times 1 ; × ; $k_t^\\top$ 1x3 k | 1 \\times d_k
+> @shapes $S_t$ 2x3 m | d_v \\times d_k ; × ; $q_t$ 3x1 q | d_k \\times 1 ; = ; $o_t$ 2x1 v | d_v \\times 1
+>
+> **말로 풀면.** 쓸 때는 이 key와 이 value를 이어 주는 작은 표를 더합니다. 읽을 때는 memory에 query를 곱합니다.
+>
+> - $S_t$: token $t$까지 쓴 memory이고, $S_{t-1}$은 그 직전의 memory입니다. 크기는 변하지 않습니다.
+> - $v_t, k_t, q_t$: token $t$의 value, key, query이며 열로 적었습니다.
+> - $v_t k_t^\\top$: 열과 행의 곱입니다. (1행, 2열)의 칸은 $v_t$의 첫 번째 숫자와 $k_t$의 두 번째 숫자를 곱한 값입니다.
+> - $o_t$: memory가 내놓는 답입니다.
+
 **Outer product** $v_t k_t^\\top$는 "$k_t$에 대해 물으면 $v_t$라고 답하라"는 뜻을 담은 행렬입니다. 이것을 $S$에 더하면 그 association이 memory에 기록됩니다. $S$에 $q$를 곱하면 memory를 읽습니다.
 
 @lab memory:basic
@@ -2924,6 +3676,12 @@ $$
 $$
 S_t\\,q = \\sum_i v_i\\,(k_i^\\top q)
 $$
+
+> **말로 풀면.** memory에 한 번 묻는 것은, 저장된 쌍마다 차례로 물은 뒤 답을 모두 더하는 것과 같습니다.
+>
+> - $S_t\\,q$: query $q$에 대해 memory가 돌려주는 값입니다.
+> - $k_i^\\top q$: 숫자 하나이며, $i$번째로 저장된 key가 query와 얼마나 잘 맞는지를 나타냅니다.
+> - $v_i$: 그 key와 함께 저장한 value입니다.
 
 저장된 모든 value가 돌아오며, 각 value의 weight는 그 key가 query와 얼마나 잘 맞는지에 따라 정해집니다. Softmax가 없는 attention과 같습니다. Key들이 서로 orthogonal한 unit vector이고 $q = k_j$이면 $v_j$를 뺀 모든 항이 사라집니다.
 
@@ -2954,6 +3712,12 @@ Dimension이 $d$인 random unit vector 두 개의 dot product는 평균이 0이�
 $$
 \\text{noise-to-signal} \\approx \\sqrt{\\frac{n-1}{d}}
 $$
+
+> **말로 풀면.** 저장한 항목이 많을수록 noise가 커지고, key가 길수록 noise가 작아집니다.
+>
+> - Noise-to-signal: 오차의 크기를 정답의 크기로 나눈 값입니다. 0.5이면 오차가 정답의 절반 정도라는 뜻입니다.
+> - $n$: 지금까지 쓴 항목의 개수입니다. 그중 하나가 정답이므로 방해하는 항목은 $n - 1$개입니다.
+> - $d$: key 하나에 들어 있는 숫자의 개수입니다.
 
 $d = 128$이고 $n = 33$이면 $\\sqrt{32/128} = 0.5$입니다. Memory는 어떤 한계에서 갑자기 무너지지 않고 서서히 나빠집니다.
 
@@ -2991,11 +3755,25 @@ $$
 S_t = \\alpha\\,S_{t-1} + v_t k_t^\\top
 $$
 
+> @shapes $S_t$ 2x3 m | d_v \\times d_k ; = ; $\\alpha\\,\\cdot$ ; $S_{t-1}$ 2x3 m | d_v \\times d_k ; + ; $v_t$ 2x1 v | d_v \\times 1 ; × ; $k_t^\\top$ 1x3 k | 1 \\times d_k
+>
+> **말로 풀면.** memory 전체를 조금 줄인 다음, 전과 같은 방법으로 씁니다.
+>
+> - $\\alpha$: decay이며 0과 1 사이의 숫자 하나입니다. 그리스 문자 "alpha"입니다. $\\alpha = 0.9$이면 step마다 모든 내용의 90%가 남습니다.
+> - $S_{t-1}, S_t$: 이 token을 쓰기 전과 쓴 뒤의 memory입니다.
+> - $v_t k_t^\\top$: 새 항목이며, value를 그 key와 이어 줍니다.
+
 $n$ step 전에 쓴 내용에는 $\\alpha^n$이 곱해져 있습니다. **반감기**는 절반이 남을 때까지 걸리는 step 수입니다.
 
 $$
 \\alpha^n = \\tfrac12 \\quad\\Rightarrow\\quad n = \\frac{\\ln 0.5}{\\ln \\alpha}
 $$
+
+> **말로 풀면.** 절반이 남을 때까지 $\\alpha$를 계속 곱하면서 step 수를 셉니다.
+>
+> - $n$: step의 개수이고, $\\alpha^n$은 $\\alpha$를 $n$번 곱한 값입니다.
+> - $\\ln$: **자연로그**입니다. "몇 제곱인가?"에 답하는 함수이므로 지수에 있던 $n$을 아래로 내려 줍니다.
+> - 두 로그가 모두 음수이므로 $n$은 양수가 됩니다.
 
 | $\\alpha$ | 반감기(tokens) |
 |---|---|
@@ -3011,6 +3789,12 @@ $$
 S_t = \\alpha_t\\,S_{t-1} + v_t k_t^\\top
 $$
 
+> **말로 풀면.** 앞의 update와 같습니다. 새로운 것은 $\\alpha$에 붙은 작은 $t$뿐입니다.
+>
+> - $\\alpha_t$: token $t$의 **gate**이며 0과 1 사이입니다. token마다 다르며, 그 token에서 계산합니다.
+> - $S_{t-1}, S_t$: 이 token을 쓰기 전과 쓴 뒤의 memory입니다.
+> - $v_t k_t^\\top$: 새 항목입니다.
+
 학습된 gate는 한 문단이 이어지는 동안 1 근처에 머물러 모든 것을 유지하고, 문서의 경계에서는 0 근처로 떨어져 memory를 깨끗이 비울 수 있습니다. 고정된 decay로는 둘 다 할 수 없습니다.
 
 ## Parallel view는 그대로 유지됩니다
@@ -3020,6 +3804,13 @@ Recurrence를 펼치면, token $j$의 기여는 그 사이에 있는 gate들의 
 $$
 o_i = \\sum_{j \\le i} \\Big(\\prod_{l=j+1}^{i}\\alpha_l\\Big)\\, v_j\\,(k_j^\\top q_i)
 $$
+
+> **말로 풀면.** 앞에서 쓴 모든 value가 돌아오며, 두 가지가 weight를 정합니다. 얼마나 살아남았는지, 그리고 key가 얼마나 잘 맞는지입니다.
+>
+> - $i$: 지금 읽는 token이고, $j$는 앞에서 쓴 token(또는 $i$ 자신)입니다.
+> - $\\prod_{l=j+1}^{i}\\alpha_l$: $\\sum$과 비슷하지만 더하지 않고 곱합니다. token $j$ 다음부터 token $i$까지 모든 gate를 곱한 값입니다.
+> - $k_j^\\top q_i$: $j$의 key가 $i$의 query와 얼마나 잘 맞는지를 나타냅니다.
+> - $j = 1$이고 $i = 3$인 예: 살아남은 몫은 $\\alpha_2 \\cdot \\alpha_3$입니다.
 
 Scalar는 어떤 순서로 곱해도 되므로 이 곱들은 cumulative product 하나에서 모두 얻을 수 있습니다. 그래서 training을 여전히 쉽게 병렬로 돌릴 수 있습니다.
 
@@ -3059,6 +3850,16 @@ $$
 S_t = S_{t-1}\\,(I - \\beta_t k_t k_t^\\top) + \\beta_t v_t k_t^\\top
 $$
 
+> @shapes $S_t$ 2x3 m | d_v \\times d_k ; = ; $S_{t-1}$ 2x3 m | d_v \\times d_k ; × ; $I - \\beta_t k_t k_t^\\top$ 3x3 k | d_k \\times d_k ; + ; $\\beta_t v_t$ 2x1 v | d_v \\times 1 ; × ; $k_t^\\top$ 1x3 k | 1 \\times d_k
+>
+> **말로 풀면.** 이전 memory를 가져와 이 key에 대해 저장된 내용을 지운 다음, 이 key의 새 value를 더합니다.
+>
+> - $S_{t-1}, S_t$: 이 token을 쓰기 전과 쓴 뒤의 memory입니다.
+> - $\\beta_t$: write 강도이며 0과 1 사이입니다. 그리스 문자 "beta"입니다.
+> - $I$: **단위행렬**입니다. 대각선은 1이고 나머지는 0이며, 곱해도 아무것도 바뀌지 않습니다.
+> - $k_t k_t^\\top$: 열과 행의 곱입니다. memory에서 $k_t$ 방향에 있는 부분을 골라내는 표입니다.
+> - $v_t k_t^\\top$: 새 항목이며, value를 그 key와 이어 줍니다.
+
 첫 번째 항은 $k_t$ 방향의 내용을 **erase**합니다. 두 번째 항은 그 자리에 새 value를 **write**합니다.
 
 @lab memory:delta
@@ -3076,6 +3877,13 @@ $$
 $$
 S_t k_t = \\big(1 - \\beta_t \\lVert k_t \\rVert^2\\big)\\,v_t^{\\text{old}} + \\beta_t \\lVert k_t \\rVert^2\\, v_t
 $$
+
+> **말로 풀면.** 쓴 직후에 memory는 이전 value와 새 value를 섞은 값을 돌려줍니다.
+>
+> - $S_t k_t$: 방금 쓴 key에 대해 memory가 내놓는 답입니다.
+> - $v_t^{\\text{old}}$: 쓰기 전에 같은 key에 대해 내놓던 답입니다.
+> - $\\lVert k_t \\rVert^2$: key 길이의 제곱입니다. 숫자를 각각 제곱해서 모두 더합니다.
+> - $\\lVert k_t \\rVert = 1$, $\\beta_t = 0.5$이고 이전 value가 4, 새 value가 8인 예: memory는 $0.5 \\cdot 4 + 0.5 \\cdot 8 = 6$을 돌려줍니다.
 
 $\\lVert k_t \\rVert = 1$이면 깔끔한 혼합인 $(1-\\beta_t)\\,\\text{old} + \\beta_t\\,\\text{new}$가 됩니다. 따라서 $\\beta_t$는 **write strength**입니다. 0이면 token을 무시하고 1이면 완전히 교체합니다. Key를 normalize하지 않으면, 긴 key 때문에 $1 - \\beta \\lVert k \\rVert^2$가 $-1$보다 작아질 수 있고, 쓰기를 반복하면 값이 폭발합니다. Gated DeltaNet은 이런 안정성을 위해 query와 key에 L2 normalization을 적용합니다.
 
@@ -3098,17 +3906,38 @@ $$
 \\mathcal{L}_t(S) = \\tfrac12\\lVert S k_t - v_t \\rVert^2
 $$
 
+> **말로 풀면.** memory가 내놓는 답과 내놓아야 할 답을 비교하고, 그 차이를 숫자 하나로 나타냅니다.
+>
+> - $\\mathcal{L}_t(S)$: memory가 $S$일 때 $t$단계의 오차입니다.
+> - $S k_t$: key에 대한 memory의 답이고, $v_t$는 정답입니다.
+> - $\\lVert \\cdot \\rVert^2$: 차이의 숫자를 각각 제곱해서 모두 더합니다.
+> - $\\tfrac12$: 다음 식을 깔끔하게 만들려고 붙인 것입니다.
+
 그 gradient는 다음과 같습니다.
 
 $$
 \\nabla_S \\mathcal{L}_t = (S k_t - v_t)\\,k_t^\\top
 $$
 
+> @shapes $\\nabla_S \\mathcal{L}_t$ 2x3 m | d_v \\times d_k ; = ; $S k_t - v_t$ 2x1 v | d_v \\times 1 ; × ; $k_t^\\top$ 1x3 k | 1 \\times d_k
+>
+> **말로 풀면.** gradient는 memory의 각 숫자를 조금 올렸을 때 오차가 어떻게 변하는지를 알려 줍니다.
+>
+> - $\\nabla_S \\mathcal{L}_t$: **gradient**이며, $S$와 크기가 같고 그 안의 숫자마다 칸이 하나씩 있는 표입니다.
+> - $S k_t - v_t$: 틀린 정도, 곧 memory의 답에서 정답을 뺀 값입니다.
+> - $k_t^\\top$: 행으로 적은 key입니다. 틀린 정도를 이 key가 쓰는 열들에 나누어 줍니다.
+
 $S_{t-1}$에서 learning rate $\\beta_t$로 gradient step을 한 번 적용하면 다음 식이 나옵니다.
 
 $$
 S_t = S_{t-1} - \\beta_t (S_{t-1}k_t - v_t)k_t^\\top
 $$
+
+> **말로 풀면.** 새 memory는 이전 memory를 오차가 줄어드는 방향으로 한 걸음 옮긴 것입니다.
+>
+> - $S_{t-1}, S_t$: 이 걸음을 옮기기 전과 옮긴 뒤의 memory입니다.
+> - $\\beta_t$: 걸음의 크기입니다.
+> - $(S_{t-1}k_t - v_t)k_t^\\top$: 위에서 구한 gradient입니다. 앞에 붙은 마이너스는 그 반대 방향, 곧 내려가는 쪽으로 간다는 뜻입니다.
 
 이것은 DeltaNet의 update와 정확히 같습니다.
 
@@ -3141,6 +3970,15 @@ Decay는 장단점이 정반대입니다. **Gated DeltaNet**은 둘 다 사용�
 $$
 \\boxed{\\;S_t = \\alpha_t\\,S_{t-1}\\,(I - \\beta_t k_t k_t^\\top) + \\beta_t v_t k_t^\\top\\;}
 $$
+
+> @shapes $S_t$ 2x3 m | d_v \\times d_k ; = ; $\\alpha_t\\,\\cdot$ ; $S_{t-1}$ 2x3 m | d_v \\times d_k ; × ; $I - \\beta_t k_t k_t^\\top$ 3x3 k | d_k \\times d_k ; + ; $\\beta_t v_t$ 2x1 v | d_v \\times 1 ; × ; $k_t^\\top$ 1x3 k | 1 \\times d_k
+>
+> **말로 풀면.** 이 module의 레슨 1에서 본 delta rule과 같고, 이전 memory 앞에 숫자가 하나 더 붙었습니다.
+>
+> - $\\alpha_t$: gate이며 memory 전체에 적용하는 0과 1 사이의 숫자 하나입니다. 모든 내용을 얼마나 남길지 정합니다.
+> - $\\beta_t$: write 강도이며 역시 0과 1 사이입니다. 이 key 아래에 저장된 내용에만 영향을 줍니다.
+> - $I - \\beta_t k_t k_t^\\top$: $k_t$ 방향의 내용을 지우는 부분입니다.
+> - $v_t k_t^\\top$: 새 항목이며, value를 그 key와 이어 줍니다.
 
 안쪽부터 바깥쪽으로 읽어 보세요. 이전 memory를 가져와 현재 key 방향을 지우고($\\beta_t$), 전체를 흐리게 한 다음($\\alpha_t$), 새 value를 씁니다($\\beta_t$).
 
@@ -3223,6 +4061,14 @@ $$
 \\text{values per layer} = h \\times d_v \\times d_k
 $$
 
+> @shapes $S$ 4x4 m | d_v \\times d_k
+>
+> **말로 풀면.** head마다 이런 표를 하나씩 가지고 있습니다. 표 하나의 칸 수를 센 다음 head의 개수를 곱합니다.
+>
+> - $h$: head의 개수입니다.
+> - $d_v$: value 하나에 들어 있는 숫자의 개수(행)입니다.
+> - $d_k$: key 하나에 들어 있는 숫자의 개수(열)입니다.
+
 이 식에는 $T$가 없습니다. $128 \\times 128$ 크기의 head 32개를 16 bits로 저장하면, 100 tokens든 1M tokens든 layer 하나에 정확히 1 MiB가 필요합니다.
 
 ## 현재 위치
@@ -3251,11 +4097,29 @@ $$
 u_t = \\beta_t\\,(v_t - S_{t-1}k_t) \\quad\\Rightarrow\\quad S_t = S_{t-1} + u_t k_t^\\top
 $$
 
+> @shapes $S_t$ 2x3 m | d_v \\times d_k ; = ; $S_{t-1}$ 2x3 m | d_v \\times d_k ; + ; $u_t$ 2x1 v | d_v \\times 1 ; × ; $k_t^\\top$ 1x3 k | 1 \\times d_k
+>
+> **말로 풀면.** 아직 부족한 부분을 찾아 그만큼만 씁니다.
+>
+> - $u_t$: $t$단계에서 실제로 쓰는 벡터입니다.
+> - $S_{t-1}k_t$: 이 key에 대해 memory가 이미 내놓는 답입니다.
+> - $v_t - S_{t-1}k_t$: 부족한 부분, 곧 새 value에서 현재의 답을 뺀 값입니다.
+> - $\\beta_t$: write 강도입니다.
+
 따라서 DeltaNet은 더하기만 하는 linear attention과 *같습니다*. 다만 $v_t$ 자리에 보정된 value인 $u_t$가 들어갑니다. 모든 $u_t$를 빠르게 구할 수 있다면 나머지는 쉬운 병렬 형태가 됩니다. 정의에 있는 $S_{t-1}$을 전개해 봅시다.
 
 $$
 u_t = \\beta_t\\Big(v_t - S_0k_t - \\sum_{i<t} u_i\\,(k_i^\\top k_t)\\Big)
 $$
+
+> @shapes $A$ 4x4 s@tril | T \\times T ; × ; $U$ 4x2 v@r3 | T \\times d_v ; = ; $\\text{rhs}$ 4x2 v@r3 | T \\times d_v
+>
+> **말로 풀면.** 새 value에서 출발합니다. 처음 memory가 내놓는 답을 빼고, 앞에서 쓴 내용들이 이 key에 보태는 값을 각각 뺍니다.
+>
+> - $S_0$: 글의 첫 token을 읽기 전의 memory입니다.
+> - $\\sum_{i<t}$: $t$보다 앞에 있는 모든 token에 대해 더하라는 뜻입니다.
+> - $k_i^\\top k_t$: 숫자 하나이며, 앞의 key가 지금의 key와 얼마나 겹치는지를 나타냅니다. 0이면 그때 쓴 내용은 여기에 영향을 주지 않습니다.
+> - 그림은 모든 단계를 한꺼번에 보여 줍니다. $U$의 $t$번째 행이 $u_t$이고, 진한 삼각형은 각 행이 자기 자신과 앞의 행에만 의존한다는 뜻입니다. 오른쪽의 "rhs"에는 처음부터 알 수 있는 값 $\\beta_t(v_t - S_0 k_t)$가 들어 있습니다.
 
 각 $u_t$는 앞의 것들에 linear하게 의존합니다. 이것은 **triangular 연립일차방정식**입니다. 이 방정식의 행렬은 모든 key 쌍의 dot product인 $KK^\\top$로 만들며, 행렬 곱 한 번으로 계산됩니다. GPU는 triangular system을 잘 풉니다.
 
@@ -3303,6 +4167,16 @@ Layer가 24개인 일반적인 transformer에는 서로 다른 weights가 24벌 
 $$
 h_0 = P(x), \\qquad h_{r+1} = F_\\theta(h_r), \\qquad \\hat{y} = G(h_R)
 $$
+
+> @shapes $h_r$ 4x5 x | T \\times d ; → ; $h_{r+1}$ 4x5 x | T \\times d
+>
+> **말로 풀면.** 입력을 준비하고, 같은 block을 $R$번 실행한 뒤, 답을 만듭니다. 들어가는 것과 나오는 것의 shape가 같으므로 출력을 그대로 다시 넣을 수 있습니다.
+>
+> - $x$: 입력 token들입니다.
+> - $h_r$: loop를 $r$번 돈 뒤의 **hidden state**이며, token마다 숫자 $d$개로 된 행이 하나씩 있습니다.
+> - $\\theta$: block의 weights입니다. 이 module에서 $\\theta$는 각도가 아닙니다.
+> - $R$: 전체 loop 횟수입니다. 따라서 $h_R$은 마지막 loop 뒤의 state입니다.
+> - $\\hat{y}$: 예측입니다. 모자 표시는 "추정한 값"이라는 뜻입니다.
 
 $P$는 입력을 준비하고, $F_\\theta$는 반복되는 core(transformer layer 하나 이상)이며, $G$는 출력을 만듭니다. 모든 반복에서 같은 $\\theta$를 사용합니다. *Recurrent-depth*, *weight-tied*, *looped* transformer는 모두 이 아이디어를 가리키는 용어입니다.
 
@@ -3365,6 +4239,13 @@ $$
 \\lceil \\log_2 p \\rceil
 $$
 
+> **말로 풀면.** 1을 몇 번 두 배로 늘려야 $p$에 도달하는지 세고, 올림합니다.
+>
+> - $p$: 몇 단계 앞까지 알고 싶은지를 나타냅니다.
+> - $\\log_2 p$: 2를 몇 제곱해야 $p$가 되는지, 곧 두 배로 늘리는 횟수입니다.
+> - $\\lceil \\cdot \\rceil$: 다음 정수로 올림하라는 뜻입니다.
+> - $p = 10$인 예: $\\log_2 10 \\approx 3.32$이므로 loop 4번입니다. 도달 범위는 2, 4, 8, 16으로 늘어납니다.
+
 매번 *같은 연산*을 하므로 weight 공유와 잘 맞습니다. Layer를 공유하지 않는 모델은 이 조회를 layer마다 따로 배워야 합니다.
 
 ## 근거
@@ -3410,11 +4291,24 @@ $$
 h_{r+1} = F_\\theta(h_r, e)
 $$
 
+> **말로 풀면.** loop마다 두 가지를 봅니다. 지금의 state와 원래의 입력입니다.
+>
+> - $h_r$: loop를 $r$번 돈 뒤의 state이고, $h_{r+1}$은 한 번 더 돈 뒤의 state입니다.
+> - $F_\\theta$: 공유하는 block이며 $\\theta$는 그 weights입니다.
+> - $e$: 원래의 입력 embedding입니다. 모든 loop에서 같으므로 잊히지 않습니다.
+
 Linear 예를 보면 어떤 효과가 있는지 알 수 있습니다. $h_{r+1} = g\\,h_r + e$이고 $|g| < 1$이면 다음과 같습니다.
 
 $$
 h^* = g\\,h^* + e \\quad\\Rightarrow\\quad h^* = \\frac{e}{1 - g}
 $$
+
+> **말로 풀면.** loop를 돌아도 바뀌지 않는 값을 찾습니다. 양쪽에 같은 $h^*$를 넣고 풀면 됩니다.
+>
+> - $h^*$: fixed point, 곧 state가 멈추는 값입니다.
+> - $g$: **gain**이며, loop마다 이전 state가 남는 비율입니다.
+> - $e$: 매 loop마다 다시 더하는 입력입니다.
+> - $g = 0.8$이고 $e = 2$인 예: $h^* = 2/0.2 = 10$입니다. 확인해 보면 $0.8 \\cdot 10 + 2 = 10$입니다.
 
 State는 어디에서 시작했든 $e$로 정해지는 **fixed point**에 자리 잡습니다. 이를 *path independence*라고 합니다. 실제로는 loop를 더 돌려도 안전하다는 뜻입니다. State가 이미 수렴했으므로 loop를 더 돌아도 거의 바뀌지 않습니다.
 
@@ -3423,6 +4317,12 @@ Fixed point까지의 거리는 loop마다 $g$배로 줄어듭니다.
 $$
 h_r - h^* = g^r\\,(h_0 - h^*)
 $$
+
+> **말로 풀면.** $r$번 돈 뒤에 남은 거리는, 처음 거리에 loop마다 $g$를 한 번씩 곱한 값입니다.
+>
+> - $h_r - h^*$: $r$번 돈 뒤에 state가 fixed point에서 아직 얼마나 떨어져 있는지입니다.
+> - $h_0 - h^*$: 처음에 얼마나 떨어져 있었는지입니다.
+> - $g^r$: $g$를 $r$번 곱한 값입니다. $g = 0.5$이면 loop마다 거리가 절반이 됩니다.
 
 ## Huginn의 방식
 
@@ -3484,6 +4384,13 @@ Huginn은 평균이 32인 치우친 분포(log-normal Poisson)에서 $R$을 뽑�
 $$
 \\frac{\\partial \\mathcal{L}}{\\partial \\theta} = \\sum_{r} \\frac{\\partial \\mathcal{L}}{\\partial h_{r+1}}\\,\\frac{\\partial h_{r+1}}{\\partial \\theta}\\Big|_{\\text{use } r}
 $$
+
+> **말로 풀면.** weights를 사용할 때마다 기여를 하나씩 계산하고 모두 더합니다.
+>
+> - $\\frac{\\partial \\mathcal{L}}{\\partial \\theta}$: 공유하는 weights $\\theta$가 조금 바뀔 때 loss $\\mathcal{L}$이 변하는 정도입니다.
+> - $\\frac{\\partial \\mathcal{L}}{\\partial h_{r+1}}$: 그 loop 뒤의 state가 바뀔 때 loss가 변하는 정도입니다.
+> - $\\frac{\\partial h_{r+1}}{\\partial \\theta}$: weights가 바뀔 때 그 state가 변하는 정도이며, 이 loop에서 사용한 것만 셉니다.
+> - $\\sum_r$: 모든 loop에 대해 더하라는 뜻입니다.
 
 Autograd는 추가 코드 없이 이를 처리합니다. 여기서 알아 둘 만한 결과는 이 항들이 서로 다른 방향을 가리킬 수 있다는 점입니다. Loop 1은 어떤 weight가 커지기를 원하고 loop 6은 작아지기를 원하면 둘은 일부 상쇄됩니다. 이 긴장이 공유의 대가입니다.
 
@@ -3562,11 +4469,25 @@ $$
 q = \\operatorname{clamp}\\!\\big(\\operatorname{round}(x/s),\\ q_{\\min},\\ q_{\\max}\\big), \\qquad \\hat{x} = s \\cdot q
 $$
 
+> **말로 풀면.** $x$가 크기 $s$인 걸음으로 몇 걸음인지 재고, 정수로 반올림해 그 정수를 저장합니다. 값을 되돌릴 때는 걸음의 크기를 곱합니다.
+>
+> - $x$: 원래 숫자이고, $\\hat{x}$는 되돌린 숫자입니다.
+> - $s$: scale, 곧 이웃한 두 grid 점 사이의 거리입니다.
+> - $q$: 저장하는 정수입니다. 이 module에서 $q$는 query가 아닙니다.
+> - $\\operatorname{clamp}$: 결과가 한계인 $q_{\\min}$과 $q_{\\max}$를 벗어나면 가까운 쪽 한계를 씁니다.
+> - $s = 0.2$이고 $x = 0.47$인 예: $x/s = 2.35$이므로 $q = 2$이고 $\\hat{x} = 0.4$입니다.
+
 값마다 작은 정수 $q$를 저장하고, group 전체에 대해 $s$ 하나를 저장합니다. symmetric $b$-bit quantization에서는 다음과 같습니다.
 
 $$
 q_{\\max} = 2^{b-1} - 1, \\qquad s = \\frac{\\max|x|}{q_{\\max}}
 $$
+
+> **말로 풀면.** 가장 큰 값이 마지막 grid 점에 정확히 놓이도록 걸음의 크기를 정합니다.
+>
+> - $b$: 값 하나에 쓰는 bit 수입니다.
+> - $q_{\\max}$: 가장 큰 정수입니다. $2^b$개의 code 가운데 절반은 음수에, 하나는 0에 쓰므로 $2^{b-1} - 1$이 남습니다.
+> - $\\max|x|$: 부호를 무시했을 때 group에서 가장 큰 값입니다.
 
 8 bits에서는 $q_{\\max} = 127$이고, 4 bits에서는 $7$입니다.
 
@@ -3577,6 +4498,12 @@ $$
 $$
 \\text{MSE} \\approx \\frac{s^2}{12}
 $$
+
+> **말로 풀면.** 일반적인 제곱 오차는 걸음의 크기에 따라서만 정해집니다.
+>
+> - $\\text{MSE}$: **mean squared error**, 곧 $(x - \\hat{x})^2$의 평균입니다.
+> - $s$: scale, 곧 grid 점 사이의 거리입니다.
+> - $12$: $-s/2$와 $s/2$ 사이에 고르게 퍼진 오차를 제곱해서 평균을 내면 나오는 숫자입니다.
 
 bit가 하나 늘 때마다 $s$가 (대략) 절반이 되므로, 제곱 오차는 약 **4**분의 1로 줄어듭니다.
 
@@ -3602,9 +4529,22 @@ $$
 s = \\frac{x_{\\max} - x_{\\min}}{2^b - 1}, \\qquad z = \\operatorname{round}\\!\\left(\\frac{-x_{\\min}}{s}\\right)
 $$
 
+> **말로 풀면.** 가장 작은 값부터 가장 큰 값까지 grid를 펼친 다음, 어떤 정수가 0을 뜻하는지 기록합니다.
+>
+> - $x_{\\min}, x_{\\max}$: 가장 작은 값과 가장 큰 값입니다.
+> - $2^b - 1$: grid 점 $2^b$개 사이에 있는 걸음의 개수입니다.
+> - $z$: zero-point, 곧 "정확히 0"을 뜻하는 정수입니다.
+> - 2 bits이고 값이 $-1$부터 $2$까지인 예: $s = 3/3 = 1$, $z = 1$입니다. 정수 0, 1, 2, 3이 $-1, 0, 1, 2$를 뜻합니다.
+
 $$
 q = \\operatorname{clamp}\\big(\\operatorname{round}(x/s) + z,\\ 0,\\ 2^b - 1\\big), \\qquad \\hat{x} = s\\,(q - z)
 $$
+
+> **말로 풀면.** 레슨 1과 같은 반올림에 $z$만큼의 이동이 더해졌습니다. 값을 되돌릴 때는 먼저 이동을 되돌리고, 그다음 scale을 곱합니다.
+>
+> - $q$: 저장하는 정수이며 0부터 $2^b - 1$까지입니다.
+> - $\\hat{x}$: 되돌린 값입니다.
+> - 위의 예를 이어 $x = 1.2$이면: $q = 1 + 1 = 2$이므로 $\\hat{x} = 1 \\cdot (2 - 1) = 1$입니다.
 
 필요하면 범위를 넓혀 0을 포함시킵니다. 그래야 실제 0이 **정확하게** 표현됩니다. padding, mask, 비활성 unit처럼 0은 어디에나 있기 때문에 이 점이 중요합니다.
 
@@ -3619,6 +4559,13 @@ quantize된 weight와 activation의 곱을 생각해 봅시다.
 $$
 s_w(q_w - z_w)\\cdot s_a(q_a - z_a)
 $$
+
+> **말로 풀면.** 저장한 두 정수를 각각 실수로 되돌린 다음 곱합니다.
+>
+> - 작은 $w$는 **weight**를, 작은 $a$는 **activation**을 뜻합니다. 각각 자신만의 scale과 zero-point가 있습니다.
+> - $s_w(q_w - z_w)$: 실수로 되돌린 weight입니다.
+> - $s_a(q_a - z_a)$: 실수로 되돌린 activation입니다.
+> - 괄호를 전개하면 $q_w q_a - q_w z_a - z_w q_a + z_w z_a$가 됩니다.
 
 전개하면 항이 네 개 나옵니다. $z_w = 0$이면 그중 두 개가 사라지는데, 실행 시점의 입력과 $z_w$에 모두 의존하는 유일한 항도 여기에 포함됩니다. 그래서 **weight는 symmetric, activation은 affine**으로 하는 경우가 많습니다.
 
@@ -3666,6 +4613,12 @@ scale도 공간을 차지합니다. weight $g$개로 된 group마다 $b_s$ bits�
 $$
 \\text{bits per weight} = b + \\frac{b_s}{g}
 $$
+
+> **말로 풀면.** weight마다 자기 bits에다, group이 함께 쓰는 scale에 대한 자기 몫을 더한 만큼 듭니다.
+>
+> - $b$: weight 하나에 쓰는 bits입니다.
+> - $b_s$: scale 하나에 쓰는 bits입니다.
+> - $g$: 그 scale을 함께 쓰는 weight의 개수입니다.
 
 4-bit weight에 16-bit scale을 쓰고 group 크기가 32이면 $4 + 16/32 = 4.5$ bits입니다.
 
@@ -3752,6 +4705,12 @@ $$
 \\text{Var}_\\infty = \\varepsilon^2(1 + \\alpha^2 + \\alpha^4 + \\dots) = \\frac{\\varepsilon^2}{1 - \\alpha^2}
 $$
 
+> **말로 풀면.** 가장 최근의 오차는 그대로 남고, 그 앞의 오차는 조금 덜 남는 식으로 이어집니다. 모두 더한 값은 어떤 한계로 다가갑니다.
+>
+> - $\\text{Var}_\\infty$: 아주 많은 step이 지난 뒤 전체 오차의 variance입니다.
+> - $\\varepsilon^2$: 한 step에서 더해지는 오차의 variance입니다. 그리스 문자 "epsilon"을 씁니다.
+> - $\\alpha^2$: 한 step이 더 지난 뒤 그 variance가 남는 비율입니다. 숫자에 $\\alpha$를 곱하면 variance에는 $\\alpha^2$이 곱해집니다.
+
 - $\\alpha = 0.9$이면 오차는 약 $5.3\\,\\varepsilon^2$에서 안정됩니다.
 - $\\alpha = 1$이면 합에 한계가 없습니다. 오차는 step 수에 따라 커집니다.
 
@@ -3764,6 +4723,13 @@ $$
 $$
 \\text{total error} \\le \\varepsilon(1 + \\rho + \\rho^2 + \\dots) = \\frac{\\varepsilon}{1 - \\rho}
 $$
+
+> **말로 풀면.** loop마다 새 오차가 더해지고 이전 오차는 모두 줄어들므로, 전체 오차는 어떤 한계를 넘지 않습니다.
+>
+> - $\\le$: "이하"라는 뜻이며, 가장 나쁜 경우를 말합니다.
+> - $\\varepsilon$: loop 하나가 더할 수 있는 가장 큰 오차입니다.
+> - $\\rho$: loop 하나가 차이를 줄이는 비율이며 1보다 작습니다. 그리스 문자 "rho"입니다.
+> - $\\rho = 0.5$인 예: loop를 아무리 많이 돌아도 전체 오차는 $2\\varepsilon$을 넘지 않습니다.
 
 contractive loop에서는 오차가 유한한 범위에 머뭅니다. $\\rho \\ge 1$이면 상한이 $R$과 함께 커집니다. 따라서 quantize된 looped 모델은 기본 loop 수뿐 아니라 실제로 사용할 **가장 큰** loop 수에서도 시험하세요.
 
@@ -3849,6 +4815,13 @@ $$
 2 \\cdot 12 \\cdot 2 \\cdot 256 \\cdot 2 = 24{,}576 \\text{ bytes per token}
 $$
 
+> **말로 풀면.** module 2의 cache 공식을 token 하나에 대해 쓰고, 이 모델의 숫자를 넣은 것입니다.
+>
+> - 첫 번째 $2$: K와 V입니다.
+> - $12$: attention layer의 개수입니다. linear layer에는 KV cache가 없습니다.
+> - $2 \\cdot 256$: KV head 2개에 숫자가 256개씩 있습니다.
+> - 마지막 $2$: 16-bit 숫자 하나에 2 bytes입니다.
+
 최대 길이인 262,144 tokens에서는 정확히 **6 GiB**입니다.
 
 **48개 layer가 모두 attention이라면** 24 GiB가 됩니다.
@@ -3878,11 +4851,30 @@ $$
 S_t = (I - \\beta_t k_t k_t^\\top)\\,\\operatorname{Diag}(\\alpha_t)\\,S_{t-1} + \\beta_t k_t v_t^\\top, \\qquad o_t = S_t^\\top q_t
 $$
 
+> @shapes $S_t$ 3x2 m | d_k \\times d_v ; = ; $I - \\beta_t k_t k_t^\\top$ 3x3 k | d_k \\times d_k ; × ; $\\operatorname{Diag}(\\alpha_t)$ 3x3 s@diag | d_k \\times d_k ; × ; $S_{t-1}$ 3x2 m | d_k \\times d_v ; + ; $\\beta_t k_t$ 3x1 k | d_k \\times 1 ; × ; $v_t^\\top$ 1x2 v | 1 \\times d_v
+>
+> **말로 풀면.** 이전 memory를 흐리게 하고, key 방향의 내용을 지운 뒤, 새 항목을 더합니다. 읽을 때는 memory를 옆으로 눕힌 다음 query를 곱합니다.
+>
+> - $S_t$: memory입니다. key의 숫자마다 행이 하나씩 있습니다.
+> - $\\operatorname{Diag}(\\alpha_t)$: 대각선(진한 칸)에 $\\alpha_t$의 숫자들이 있고 나머지는 0인 행렬입니다. 이 행렬을 곱하면 memory의 각 행에 서로 다른 숫자가 곱해집니다.
+> - $\\beta_t$: write 강도입니다.
+> - $k_t v_t^\\top$: 새 항목이며, key를 그 value와 이어 줍니다.
+> - $o_t$: query $q_t$에 대한 답입니다.
+
 module 5의 Gated DeltaNet과 나란히 놓아 봅시다.
 
 $$
 S_t = \\alpha_t\\,S_{t-1}\\,(I - \\beta_t k_t k_t^\\top) + \\beta_t v_t k_t^\\top, \\qquad o_t = S_t q_t
 $$
+
+> @shapes $S_t$ 2x3 m | d_v \\times d_k ; = ; $\\alpha_t\\,\\cdot$ ; $S_{t-1}$ 2x3 m | d_v \\times d_k ; × ; $I - \\beta_t k_t k_t^\\top$ 3x3 k | d_k \\times d_k ; + ; $\\beta_t v_t$ 2x1 v | d_v \\times 1 ; × ; $k_t^\\top$ 1x3 k | 1 \\times d_k
+>
+> **말로 풀면.** module 5에서 본 것과 같은 단계입니다. 표의 크기를 위의 그림과 비교해 보세요.
+>
+> - $S_t$: memory이며, 여기서는 key의 숫자마다 *열*이 하나씩 있습니다.
+> - $\\alpha_t$: memory 전체에 적용하는 숫자 하나입니다.
+> - $\\beta_t$: write 강도입니다.
+> - $o_t = S_t q_t$: 읽기이며 transpose가 없습니다.
 
 ## 1단계: 표기 차이 없애기
 
@@ -3940,6 +4932,14 @@ cache 공식은 곱이므로, 서로 독립적인 절약 효과는 곱해집니�
 $$
 2 \\times \\underbrace{L_{attn}}_{\\text{hybrid}} \\times \\underbrace{h_{kv}}_{\\text{GQA}} \\times d_{head} \\times T \\times \\underbrace{\\text{bytes}}_{\\text{quantization}}
 $$
+
+> **말로 풀면.** module 2의 cache 공식이 다시 나왔습니다. 중괄호 아래의 단어는 그 항을 줄이는 기법의 이름입니다.
+>
+> - $L_{attn}$: attention을 쓰는 layer의 개수입니다.
+> - $h_{kv}$: 그런 layer 하나에 있는 KV head의 개수입니다.
+> - $d_{head}$: key 하나 또는 value 하나에 들어 있는 숫자의 개수입니다.
+> - $T$: context에 있는 token의 개수입니다.
+> - Bytes: 저장하는 숫자 하나의 크기입니다.
 
 3:1 hybrid(÷4), head를 32개에서 8개로 줄인 GQA(÷4), 16-bit 대신 4-bit cache(÷4)를 함께 쓰면 cache가 **64분의 1로** 작아집니다. *품질* 손실은 이렇게 예측 가능한 방식으로 합쳐지지 않으므로, 각 부분뿐 아니라 조합도 시험해야 합니다.
 
@@ -4018,7 +5018,7 @@ parameter가 12B(120억)개인 모델에 쓸 수 있는 메모리가 16 GB이고
 자신 없는 질문이 있으면 해당 lesson으로 돌아가 lab을 다시 써 보세요. 각 module의 연습 페이지는 매번 새로운 숫자를 냅니다.
 `});function wt(e,t){let n=e.match(/(m\d+)\.md$/)[1],[r,...i]=t.split(/^=== /m),[a,...o]=r.trim().split(`
 `),s=i.map(e=>{let t=e.indexOf(`
-`),[n,r,i]=e.slice(0,t).split(`|`).map(e=>e.trim());return{id:n,title:r,minutes:Number(i),body:e.slice(t+1).trim()}});return{id:n,n:Number(n.slice(1)),title:a.replace(/^# /,``),blurb:o.join(` `).trim(),lessons:s}}var Tt=Object.entries(St).map(([e,t])=>function(e,t){let n=()=>ne()===`ko`?t:e;return{id:e.id,n:e.n,get title(){return n().title},get blurb(){return n().blurb},lessons:e.lessons.map((e,t)=>({id:e.id,minutes:e.minutes,get title(){return n().lessons[t].title},get body(){return n().lessons[t].body}}))}}(wt(e,t),wt(e,Ct[e.replace(`/content/`,`/content/ko/`)]))).sort((e,t)=>e.n-t.n),Et=pt,en=e=>new Map(Object.values(e).flat().map(e=>[e.id,e])),[tn,nn]=[en(Et),en(xt)],rn=e=>(ne()===`ko`?nn:tn).get(e),an=new Map(Tt.flatMap(e=>e.lessons.map(t=>[t.id,{lesson:t,module:e}]))),on=Tt.map(e=>e.id),sn={id:`midterm`,get title(){return E(`Midterm exam`,`중간시험`)},modules:on.slice(0,4),mix:{concept:2,numeric:2,code:1},pass:.75,minutes:45},cn={id:`final`,get title(){return E(`Final exam`,`기말시험`)},modules:on,mix:{concept:2,numeric:2,code:1},pass:.75,minutes:90},ln=e=>({id:`quiz-${e.id}`,get title(){return E(`Module ${e.n} quiz: ${e.title}`,`모듈 ${e.n} 퀴즈: ${e.title}`)},modules:[e.id],mix:{concept:6,numeric:3,code:3},pass:.8}),un=new Map([...Tt.map(ln),sn,cn].map(e=>[e.id,e]));function dn(e,t){return t.n===1?!0:he(e,`quiz-m${t.n-1}`)?t.n!==5||he(e,`midterm`):!1}function fn(e,t){if(t===`midterm`)return Tt.slice(0,4).every(t=>he(e,`quiz-${t.id}`));if(t===`final`)return he(e,`midterm`)&&Tt.every(t=>he(e,`quiz-${t.id}`));let n=Tt.find(e=>`quiz-${e.id}`===t);return!!n&&dn(e,n)}var pn=e=>e.modules.length*(e.mix.concept+e.mix.numeric+e.mix.code),mn={cdot:` times `,times:` by `,top:` transpose `,dots:` and so on `,ldots:` and so on `,ln:` natural log of `,log:` log `,to:` to `,infty:` infinity `,approx:` is about `,cos:` cosine of `,sin:` sine of `,sum:` the sum of `,in:` in `,propto:` is proportional to `,pm:` plus or minus `,max:` max `,min:` min `,ge:` is at least `,le:` is at most `,geq:` is at least `,leq:` is at most `,neq:` is not equal to `,exp:` exp `,partial:` partial `,varepsilon:` epsilon `,langle:` `,rangle:` `,lVert:` the norm of `,rVert:` `,quad:` `,qquad:` `,left:` `,right:` `,odot:` element-wise times `},hn=e=>e.replace(/([A-Za-z])(?=[A-Za-z])/g,`$1 `);function gn(e){let t=e.replace(/\{,\}/g,``).replace(/\\[,;:! ]/g,` `).replace(/\\%/g,` percent `).replace(/\\\|/g,` `),n=[],r=e=>` @${n.push(e)-1}@ `;t=t.replace(/\\(?:text|operatorname|mathrm)\{([^{}]*)\}/g,(e,t)=>r(t)),t=t.replace(/\\math(?:bb|cal|bf)\{([^{}]*)\}/g,`$1`).replace(/\\hat\{?([A-Za-z])\}?/g,(e,t)=>`${r(t)}${r(`hat`)}`),t=t.replace(/\^\{?\s*(?:T|\\top)\s*\}?(?![A-Za-z])/g,()=>r(`transpose`)),t=t.replace(/_\{?head\}?/g,()=>r(`head`));for(let e=0;e<4;e++)t=t.replace(/\\[td]?frac\{([^{}]*)\}\{([^{}]*)\}/g,(e,t,n)=>`(${t})${r(`over`)}(${n})`).replace(/\\sqrt\{([^{}]*)\}/g,(e,t)=>`${r(`the square root of`)}${t} `).replace(/\^\{([^{}]*)\}/g,(e,t)=>`${r(`to the`)}${t} `).replace(/_\{([^{}]*)\}/g,` $1 `);return t=t.replace(/\^2/g,()=>r(`squared`)).replace(/\^(\S)/g,(e,t)=>`${r(`to the`)}${t} `),t=t.replace(/\\([A-Za-z]+)/g,(e,t)=>r((mn[t]??t).trim())),t=t.replace(/=/g,()=>r(`equals`)).replace(/\+/g,()=>r(`plus`)).replace(/-/g,()=>r(`minus`)).replace(/\//g,()=>r(`over`)).replace(/>/g,()=>r(`is greater than`)).replace(/</g,()=>r(`is less than`)).replace(/°/g,()=>r(`degrees`)).replace(/'/g,()=>r(`prime`)),t=hn(t.replace(/[_{}\\^&|]/g,` `).replace(/[()[\]]/g,` `)),vn(t.replace(/@\s*(\d+)\s*@/g,(e,t)=>n[Number(t)])).replace(/\s+/g,` `).replace(/ ([,.])/g,`$1`).trim()}var _n=[[/(\d),(?=\d{3}\b)/g,`$1`],[/e⁻?ˣ/g,`e to the x`],[/₀/g,` zero`],[/₁/g,` one`],[/₂/g,` two`],[/₄/g,` four`],[/ᵢ/g,` i`],[/²/g,` squared`],[/³/g,` cubed`],[/⁴/g,` to the fourth`],[/10⁹/g,`a billion`],[/⁹/g,` to the ninth`],[/⁰/g,` to the zero`],[/¹/g,` to the one`],[/ᵀ/g,` transpose`],[/√/g,` the square root of `],[/×/g,` by `],[/·/g,` times `],[/÷/g,` divided by `],[/→|←/g,` to `],[/≈/g,` is about `],[/∞/g,` infinity`],[/≤/g,` is at most `],[/≥/g,` is at least `],[/−(?=\s)/g,` minus `],[/−/g,` minus `],[/°/g,` degrees`],[/‖/g,` `],[/(\d)–(?=\d)/g,`$1 to `],[/–/g,`, `],[/…/g,`. `],[/α/g,` alpha `],[/β/g,` beta `],[/θ/g,` theta `],[/φ/g,` phi `],[/ε/g,` epsilon `],[/π/g,` pi `],[/(\w)_(?=\w)/g,`$1 `],[/ = /g,` equals `],[/[{}\\`*]/g,` `]],vn=e=>_n.reduce((e,[t,n])=>e.replace(t,n),e),yn=[[/\bRoPE\b/g,`rope`],[/\bDeltaNet\b/g,`Delta Net`],[/\bsoftmax\b/gi,`soft max`],[/\bKV\b/g,`K V`],[/\blogit(s?)\b/gi,`lodgit$1`],[/\bint(\d)/gi,`int $1`]],bn=e=>yn.reduce((e,[t,n])=>e.replace(t,n),vn(e)).replace(/\s+/g,` `).replace(/ ([,.;:!?])/g,`$1`).trim(),xn={owner:null,state:`idle`,error:``},Sn=new Set,Cn=e=>{xn={...xn,...e},Sn.forEach(e=>e())},wn={get:()=>xn,subscribe:e=>(Sn.add(e),()=>{Sn.delete(e)})},Tn=null,En=null,er=null,tr=[],nr=0,rr=0,ir=0,ar=1,or=Promise.resolve(),sr=null;function cr(e){let t=or.then(async()=>{let t=await(Tn??=new Promise((e,t)=>{let n=new Worker(new URL(`paradee/paradee-worker.mjs`,document.baseURI),{type:`module`}),r=e=>{n.terminate(),Tn=null,t(Error(e))};n.onerror=e=>r(e.message||`The voice could not start.`),n.onmessage=({data:t})=>t.op===`loaded`?e(n):r(t.message),n.postMessage({op:`load`,model:`v2g_v3`})})),n=++ir,r=[];await new Promise((i,a)=>{t.onerror=e=>{t.terminate(),Tn=null,a(Error(e.message))},t.onmessage=({data:e})=>{e.id===n&&(e.op===`chunk`?r.push(e.samples):e.op===`done`?i():e.op===`error`&&a(Error(e.message)))},t.postMessage({op:`speak`,id:n,text:e,speed:ar})});let i=new Float32Array(r.reduce((e,t)=>e+t.length,0)),a=0;for(let e of r)i.set(e,a),a+=e.length;return i});return or=t.catch(()=>void 0),t}var lr=e=>`${ar}|${tr[e]?.text}`,ur=e=>sr?.key===lr(e)?sr.audio:cr(tr[e].text),dr=e=>{if(document.querySelectorAll(`.reading`).forEach(e=>e.classList.remove(`reading`)),!e)return;e.classList.add(`reading`);let t=e.getBoundingClientRect();(t.top<120||t.bottom>innerHeight-60)&&e.scrollIntoView({block:`center`,behavior:matchMedia(`(prefers-reduced-motion: reduce)`).matches?`auto`:`smooth`})},fr=()=>{er&&=(er.onended=null,er.stop(),null)};async function pr(e){let t=++rr;if(fr(),e>=tr.length)return mr();nr=e,dr(tr[e].el);try{xn.state!==`playing`&&Cn({state:`loading`});let n=await ur(e);if(t!==rr)return;let r=()=>{t===rr&&pr(e+1)};if(!n.length)return r();let i=En.createBuffer(1,n.length,24e3);i.copyToChannel(n,0),(er=new AudioBufferSourceNode(En,{buffer:i})).connect(En.destination),er.onended=()=>setTimeout(r,180),er.start(),Cn({state:`playing`}),tr[e+1]&&(sr={key:lr(e+1),audio:cr(tr[e+1].text)}).audio.catch(()=>{sr=null})}catch(e){t===rr&&(mr(),Cn({error:e instanceof Error?e.message.split(`
+`),[n,r,i]=e.slice(0,t).split(`|`).map(e=>e.trim());return{id:n,title:r,minutes:Number(i),body:e.slice(t+1).trim()}});return{id:n,n:Number(n.slice(1)),title:a.replace(/^# /,``),blurb:o.join(` `).trim(),lessons:s}}var Tt=Object.entries(St).map(([e,t])=>function(e,t){let n=()=>ne()===`ko`?t:e;return{id:e.id,n:e.n,get title(){return n().title},get blurb(){return n().blurb},lessons:e.lessons.map((e,t)=>({id:e.id,minutes:e.minutes,get title(){return n().lessons[t].title},get body(){return n().lessons[t].body}}))}}(wt(e,t),wt(e,Ct[e.replace(`/content/`,`/content/ko/`)]))).sort((e,t)=>e.n-t.n),Et=pt,en=e=>new Map(Object.values(e).flat().map(e=>[e.id,e])),[tn,nn]=[en(Et),en(xt)],rn=e=>(ne()===`ko`?nn:tn).get(e),an=new Map(Tt.flatMap(e=>e.lessons.map(t=>[t.id,{lesson:t,module:e}]))),on=Tt.map(e=>e.id),sn={id:`midterm`,get title(){return E(`Midterm exam`,`중간시험`)},modules:on.slice(0,4),mix:{concept:2,numeric:2,code:1},pass:.75,minutes:45},cn={id:`final`,get title(){return E(`Final exam`,`기말시험`)},modules:on,mix:{concept:2,numeric:2,code:1},pass:.75,minutes:90},ln=e=>({id:`quiz-${e.id}`,get title(){return E(`Module ${e.n} quiz: ${e.title}`,`모듈 ${e.n} 퀴즈: ${e.title}`)},modules:[e.id],mix:{concept:6,numeric:3,code:3},pass:.8}),un=new Map([...Tt.map(ln),sn,cn].map(e=>[e.id,e]));function dn(e,t){return t.n===1?!0:he(e,`quiz-m${t.n-1}`)?t.n!==5||he(e,`midterm`):!1}function fn(e,t){if(t===`midterm`)return Tt.slice(0,4).every(t=>he(e,`quiz-${t.id}`));if(t===`final`)return he(e,`midterm`)&&Tt.every(t=>he(e,`quiz-${t.id}`));let n=Tt.find(e=>`quiz-${e.id}`===t);return!!n&&dn(e,n)}var pn=e=>e.modules.length*(e.mix.concept+e.mix.numeric+e.mix.code),mn={cdot:` times `,times:` by `,top:` transpose `,dots:` and so on `,ldots:` and so on `,ln:` natural log of `,log:` log `,to:` to `,infty:` infinity `,approx:` is about `,cos:` cosine of `,sin:` sine of `,sum:` the sum of `,in:` in `,propto:` is proportional to `,pm:` plus or minus `,max:` max `,min:` min `,ge:` is at least `,le:` is at most `,geq:` is at least `,leq:` is at most `,neq:` is not equal to `,exp:` exp `,partial:` partial `,varepsilon:` epsilon `,langle:` `,rangle:` `,lVert:` the norm of `,rVert:` `,quad:` `,qquad:` `,left:` `,right:` `,odot:` element-wise times `,prod:` the product of `,nabla:` the gradient `,Rightarrow:` therefore `,leftarrow:` becomes `,rightarrow:` to `,lceil:` the ceiling of `,rceil:` `,mid:` given `},hn=e=>e.replace(/([A-Za-z])(?=[A-Za-z])/g,`$1 `);function gn(e){let t=e.replace(/\{,\}/g,``).replace(/\\[,;:! ]/g,` `).replace(/\\%/g,` percent `).replace(/\\\|/g,` `),n=[],r=e=>` @${n.push(e)-1}@ `;t=t.replace(/\\(?:text|operatorname|mathrm)\{([^{}]*)\}/g,(e,t)=>r(t)),t=t.replace(/\\math(?:bb|cal|bf)\{([^{}]*)\}/g,`$1`).replace(/\\hat\{?([A-Za-z])\}?/g,(e,t)=>`${r(t)}${r(`hat`)}`),t=t.replace(/\^\{?\s*(?:T|\\top)\s*\}?(?![A-Za-z])/g,()=>r(`transpose`)),t=t.replace(/\\[bB]igg?[lr]?(?![A-Za-z])/g,` `),t=t.replace(/\\[td]?frac(\d)(\d)/g,`\\frac{$1}{$2}`).replace(/\\frac\{1\}\{2\}/g,()=>r(`one half`)).replace(/\^\{?\*\}?/g,()=>r(`star`)),t=t.replace(/_\{?head\}?/g,()=>r(`head`));for(let e=0;e<4;e++)t=t.replace(/\\[td]?frac\{([^{}]*)\}\{([^{}]*)\}/g,(e,t,n)=>`(${t})${r(`over`)}(${n})`).replace(/\\sqrt\{([^{}]*)\}/g,(e,t)=>`${r(`the square root of`)}${t} `).replace(/\^\{([^{}]*)\}/g,(e,t)=>`${r(`to the`)}${t} `).replace(/_\{([^{}]*)\}/g,` $1 `);return t=t.replace(/\^2/g,()=>r(`squared`)).replace(/\^(\S)/g,(e,t)=>`${r(`to the`)}${t} `),t=t.replace(/\\([A-Za-z]+)/g,(e,t)=>r((mn[t]??t).trim())),t=t.replace(/=/g,()=>r(`equals`)).replace(/\+/g,()=>r(`plus`)).replace(/-/g,()=>r(`minus`)).replace(/\//g,()=>r(`over`)).replace(/>/g,()=>r(`is greater than`)).replace(/</g,()=>r(`is less than`)).replace(/°/g,()=>r(`degrees`)).replace(/'/g,()=>r(`prime`)),t=hn(t.replace(/[_{}\\^&|]/g,` `).replace(/[()[\]]/g,` `)),vn(t.replace(/@\s*(\d+)\s*@/g,(e,t)=>n[Number(t)])).replace(/\s+/g,` `).replace(/ ([,.])/g,`$1`).trim()}var _n=[[/(\d),(?=\d{3}\b)/g,`$1`],[/e⁻?ˣ/g,`e to the x`],[/₀/g,` zero`],[/₁/g,` one`],[/₂/g,` two`],[/₄/g,` four`],[/ᵢ/g,` i`],[/²/g,` squared`],[/³/g,` cubed`],[/⁴/g,` to the fourth`],[/10⁹/g,`a billion`],[/⁹/g,` to the ninth`],[/⁰/g,` to the zero`],[/¹/g,` to the one`],[/ᵀ/g,` transpose`],[/√/g,` the square root of `],[/×/g,` by `],[/·/g,` times `],[/÷/g,` divided by `],[/→|←/g,` to `],[/≈/g,` is about `],[/∞/g,` infinity`],[/≤/g,` is at most `],[/≥/g,` is at least `],[/−(?=\s)/g,` minus `],[/−/g,` minus `],[/°/g,` degrees`],[/‖/g,` `],[/(\d)–(?=\d)/g,`$1 to `],[/–/g,`, `],[/…/g,`. `],[/α/g,` alpha `],[/β/g,` beta `],[/θ/g,` theta `],[/φ/g,` phi `],[/ε/g,` epsilon `],[/π/g,` pi `],[/(\w)_(?=\w)/g,`$1 `],[/ = /g,` equals `],[/[{}\\`*]/g,` `]],vn=e=>_n.reduce((e,[t,n])=>e.replace(t,n),e),yn=[[/\bRoPE\b/g,`rope`],[/\bDeltaNet\b/g,`Delta Net`],[/\bsoftmax\b/gi,`soft max`],[/\bKV\b/g,`K V`],[/\blogit(s?)\b/gi,`lodgit$1`],[/\bint(\d)/gi,`int $1`]],bn=e=>yn.reduce((e,[t,n])=>e.replace(t,n),vn(e)).replace(/\s+/g,` `).replace(/ ([,.;:!?])/g,`$1`).trim(),xn={owner:null,state:`idle`,error:``},Sn=new Set,Cn=e=>{xn={...xn,...e},Sn.forEach(e=>e())},wn={get:()=>xn,subscribe:e=>(Sn.add(e),()=>{Sn.delete(e)})},Tn=null,En=null,er=null,tr=[],nr=0,rr=0,ir=0,ar=1,or=Promise.resolve(),sr=null;function cr(e){let t=or.then(async()=>{let t=await(Tn??=new Promise((e,t)=>{let n=new Worker(new URL(`paradee/paradee-worker.mjs`,document.baseURI),{type:`module`}),r=e=>{n.terminate(),Tn=null,t(Error(e))};n.onerror=e=>r(e.message||`The voice could not start.`),n.onmessage=({data:t})=>t.op===`loaded`?e(n):r(t.message),n.postMessage({op:`load`,model:`v2g_v3`})})),n=++ir,r=[];await new Promise((i,a)=>{t.onerror=e=>{t.terminate(),Tn=null,a(Error(e.message))},t.onmessage=({data:e})=>{e.id===n&&(e.op===`chunk`?r.push(e.samples):e.op===`done`?i():e.op===`error`&&a(Error(e.message)))},t.postMessage({op:`speak`,id:n,text:e,speed:ar})});let i=new Float32Array(r.reduce((e,t)=>e+t.length,0)),a=0;for(let e of r)i.set(e,a),a+=e.length;return i});return or=t.catch(()=>void 0),t}var lr=e=>`${ar}|${tr[e]?.text}`,ur=e=>sr?.key===lr(e)?sr.audio:cr(tr[e].text),dr=e=>{if(document.querySelectorAll(`.reading`).forEach(e=>e.classList.remove(`reading`)),!e)return;e.classList.add(`reading`);let t=e.getBoundingClientRect();(t.top<120||t.bottom>innerHeight-60)&&e.scrollIntoView({block:`center`,behavior:matchMedia(`(prefers-reduced-motion: reduce)`).matches?`auto`:`smooth`})},fr=()=>{er&&=(er.onended=null,er.stop(),null)};async function pr(e){let t=++rr;if(fr(),e>=tr.length)return mr();nr=e,dr(tr[e].el);try{xn.state!==`playing`&&Cn({state:`loading`});let n=await ur(e);if(t!==rr)return;let r=()=>{t===rr&&pr(e+1)};if(!n.length)return r();let i=En.createBuffer(1,n.length,24e3);i.copyToChannel(n,0),(er=new AudioBufferSourceNode(En,{buffer:i})).connect(En.destination),er.onended=()=>setTimeout(r,180),er.start(),Cn({state:`playing`}),tr[e+1]&&(sr={key:lr(e+1),audio:cr(tr[e+1].text)}).audio.catch(()=>{sr=null})}catch(e){t===rr&&(mr(),Cn({error:e instanceof Error?e.message.split(`
 `)[0]:String(e)}))}}function mr(){rr++,fr(),dr(),tr=[],sr=null,xn.state!==`idle`&&Cn({owner:null,state:`idle`})}function hr(){En?.suspend(),Cn({state:`paused`})}function gr(){En?.resume(),Cn({state:`playing`})}function _r(e){En?.resume(),Cn({state:`loading`}),pr(Math.max(0,nr+e))}var vr=e((e=>{var t=Symbol.for(`react.transitional.element`);function n(e,n,r){var i=null;if(r!==void 0&&(i=``+r),n.key!==void 0&&(i=``+n.key),`key`in n)for(var a in r={},n)a!==`key`&&(r[a]=n[a]);else r=n;return n=r.ref,{$$typeof:t,type:e,key:i,ref:n===void 0?null:n,props:r}}e.Fragment=Symbol.for(`react.fragment`),e.jsx=n,e.jsxs=n})),j=e(((e,t)=>{t.exports=vr()}))(),yr=[.8,1,1.2,1.5],br=`coursework-rate`,xr=()=>{try{let e=Number(localStorage.getItem(br));return yr.includes(e)?e:1}catch{return 1}};function Sr({root:e,label:t}){let n=g.useSyncExternalStore(wn.subscribe,wn.get),r=g.useId(),[i,a]=g.useState(xr),o=n.owner===r;return g.useEffect(()=>()=>{wn.get().owner===r&&mr()},[r]),ne()===`en`?j.jsxs(`div`,{className:o?`listen on`:`listen`,"data-silent":!0,role:`group`,"aria-label":`Read aloud`,children:[o?j.jsxs(j.Fragment,{children:[j.jsx(`button`,{type:`button`,onClick:n.state===`paused`?gr:hr,disabled:n.state===`loading`,children:n.state===`paused`?`Resume`:`Pause`}),j.jsx(`button`,{type:`button`,onClick:mr,children:`Stop`}),j.jsx(`button`,{type:`button`,onClick:()=>_r(-1),children:`Back`}),j.jsx(`button`,{type:`button`,onClick:()=>_r(1),children:`Skip`}),j.jsxs(`label`,{children:[`Speed `,j.jsx(`select`,{value:i,onChange:e=>{let t=Number(e.target.value);a(t),function(e){ar=e,xn.state!==`idle`&&_r(0)}(t);try{localStorage.setItem(br,String(t))}catch{}},children:yr.map(e=>j.jsxs(`option`,{value:e,children:[e,`×`]},e))})]})]}):j.jsx(`button`,{type:`button`,onClick:()=>e.current&&function(e,t,n){mr(),ar=n,tr=function(e){let t=[];for(let n of e.querySelectorAll(`h1,h2,h3,h4,p,li,summary,legend .num,label.option,div.math,pre,table,section.lab`)){if(n.closest(`[data-silent]`))continue;let r=n.parentElement.closest(`section.lab,table,pre,li,label.option`);if(r&&e.contains(r)&&!(n.matches(`div.math,pre`)&&r.matches(`li`)))continue;let i=n.closest(`details:not([open])`),a;if(!i||n.matches(`summary`)&&n.parentElement===i){if(n.matches(`section.lab`))a=`Interactive lab: ${bn(n.querySelector(`h3`)?.textContent??``)}. Try it on the screen.`;else if(n.matches(`table`))a=`There is a table on the screen.`;else if(n.matches(`pre`))a=`There is code on the screen.`;else if(n.matches(`div.math`))a=`There is a formula on the screen.`;else{let e=n.cloneNode(!0);e.querySelectorAll(`div.math,pre,table,.ans`).forEach(e=>e.remove()),e.querySelectorAll(`.katex`).forEach(e=>e.replaceWith(` ${gn(e.querySelector(`annotation`)?.textContent??``)} `)),a=bn(e.textContent??``),n.matches(`.num`)&&(a=`Question ${a}`)}/[a-z0-9]/i.test(a)&&t.push({el:n,text:/[.!?:]$/.test(a)?a:`${a}.`})}}return t}(t);try{let e=navigator.audioSession;e&&(e.type=`playback`),En??=new AudioContext}catch{Cn({error:`This device cannot play audio.`});return}En.resume(),Cn({owner:e,error:``,state:`loading`}),pr(0)}(r,e.current,xr()),children:t}),!o&&n.error&&j.jsxs(`span`,{className:`small`,role:`alert`,children:[`Read-aloud did not work: `,n.error]})]}):null}var Cr=((e,t,n)=>(n=e==null?{}:o(i(e)),s(!e||!e.__esModule||!a.call(e,`default`)?h(n,`default`,{value:e,enumerable:!0}):n,e)))(e(((e,t)=>{var n=class{constructor(e){e.data===void 0&&(e.data={}),this.data=e.data,this.isMatchIgnored=!1}ignoreMatch(){this.isMatchIgnored=!0}};function r(e){return e.replace(/&/g,`&amp;`).replace(/</g,`&lt;`).replace(/>/g,`&gt;`).replace(/"/g,`&quot;`).replace(/'/g,`&#x27;`)}function i(e,...t){let n=Object.create(null);for(let t in e)n[t]=e[t];return t.forEach(function(e){for(let t in e)n[t]=e[t]}),n}function a(e){if(typeof e!=`object`||!e||Object.isFrozen(e))return e;Object.freeze(e);for(let t of Object.getOwnPropertyNames(e))a(e[t]);return e}var o=`</span>`,s=e=>!!e.scope,c=(e,{prefix:t})=>{if(e.startsWith(`language:`))return e.replace(`language:`,`language-`);if(e.includes(`.`)){let n=e.split(`.`);return[`${t}${n.shift()}`,...n.map((e,t)=>`${e}${`_`.repeat(t+1)}`)].join(` `)}return`${t}${e}`},l=class{constructor(e,t){this.buffer=``,this.classPrefix=t.classPrefix,e.walk(this)}addText(e){this.buffer+=r(e)}openNode(e){if(!s(e))return;let t=c(e.scope,{prefix:this.classPrefix});this.span(t)}closeNode(e){s(e)&&(this.buffer+=o)}value(){return this.buffer}span(e){this.buffer+=`<span class="${e}">`}},u=(e={})=>{let t={children:[]};return Object.assign(t,e),t},d=class e{constructor(){this.rootNode=u(),this.stack=[this.rootNode]}get top(){return this.stack[this.stack.length-1]}get root(){return this.rootNode}add(e){this.top.children.push(e)}openNode(e){let t=u({scope:e});this.add(t),this.stack.push(t)}closeNode(){if(this.stack.length>1)return this.stack.pop()}closeAllNodes(){for(;this.closeNode(););}toJSON(){return JSON.stringify(this.rootNode,null,4)}walk(e){return this.constructor._walk(e,this.rootNode)}static _walk(e,t){return typeof t==`string`?e.addText(t):t.children&&(e.openNode(t),t.children.forEach(t=>this._walk(e,t)),e.closeNode(t)),e}static _collapse(t){typeof t!=`string`&&t.children&&(t.children.every(e=>typeof e==`string`)?t.children=[t.children.join(``)]:t.children.forEach(t=>{e._collapse(t)}))}},f=class extends d{constructor(e){super(),this.options=e}addText(e){e!==``&&this.add(e)}startScope(e){this.openNode(e)}endScope(){this.closeNode()}__addSublanguage(e,t){let n=e.root;t&&(n.scope=`language:${t}`),this.add(n)}toHTML(){return new l(this,this.options).value()}finalize(){return this.closeAllNodes(),!0}};function p(e){return e?typeof e==`string`?e:e.source:null}function m(e){return _(`(?=`,e,`)`)}function h(e){return _(`(?:`,e,`)*`)}function g(e){return _(`(?:`,e,`)?`)}function _(...e){return e.map(e=>p(e)).join(``)}function v(...e){return`(`+(function(e){let t=e[e.length-1];return typeof t==`object`&&t.constructor===Object?(e.splice(e.length-1,1),t):{}}(e).capture?``:`?:`)+e.map(e=>p(e)).join(`|`)+`)`}function y(e){return RegExp(e.toString()+`|`).exec(``).length-1}var b=new RegExp(v(/\[(?:[^\\\]]|\\.)*\]/,/\(\?<(?![=!])[^>]+>/,/\(\?'[^']+'/,/\(\??/,/\\([1-9][0-9]*)/,/\\./));function x(e,{joinWith:t}){let n=0;return e.map(e=>{n+=1;let t=n,r=p(e),i=``;for(;r.length>0;){let e=b.exec(r);if(!e){i+=r;break}i+=r.substring(0,e.index),r=r.substring(e.index+e[0].length),e[0][0]===`\\`&&e[1]?i+=`\\`+String(Number(e[1])+t):(i+=e[0],(e[0]===`(`||/^\(\?[<']/.test(e[0]))&&n++)}return i}).map(e=>`(${e})`).join(t)}var S=/\b\B/,C=`[a-zA-Z]\\w*`,w=`[a-zA-Z_]\\w*`,T=`\\b\\d+(\\.\\d+)?`,ee=`(-?)(\\b0[xX][a-fA-F0-9]+|(\\b\\d+(\\.\\d*)?|\\.\\d+)([eE][-+]?\\d+)?)`,te=`\\b(0b[01]+)`,ne=(e={})=>{let t=/^#![ ]*\//;return e.binary&&(e.begin=_(t,/.*\b/,e.binary,/\b.*/)),i({scope:`meta`,begin:t,end:/$/,relevance:0,"on:begin":(e,t)=>{e.index!==0&&t.ignoreMatch()}},e)},re={begin:`\\\\[\\s\\S]`,relevance:0},E={scope:`string`,begin:`'`,end:`'`,illegal:`\\n`,contains:[re]},D={scope:`string`,begin:`"`,end:`"`,illegal:`\\n`,contains:[re]},ie={begin:/\b(a|an|the|are|I'm|isn't|don't|doesn't|won't|but|just|should|pretty|simply|enough|gonna|going|wtf|so|such|will|you|your|they|like|more)\b/},ae=function(e,t,n={}){let r=i({scope:`comment`,begin:e,end:t,contains:[]},n);r.contains.push({scope:`doctag`,begin:`[ ]*(?=(TODO|FIXME|NOTE|BUG|OPTIMIZE|HACK|XXX):)`,end:/(TODO|FIXME|NOTE|BUG|OPTIMIZE|HACK|XXX):/,excludeBegin:!0,relevance:0});let a=v(`I`,`a`,`is`,`so`,`us`,`to`,`at`,`if`,`in`,`it`,`on`,/[A-Za-z]+['](d|ve|re|ll|t|s|n)/,/[A-Za-z]+[-][a-z]+/,/[A-Za-z][a-z]{2,}/);return r.contains.push({begin:_(/[ ]+/,`(`,a,/[.]?[:]?([.][ ]|[ ])/,`){3}`)}),r},oe=ae(`//`,`$`),se=ae(`/\\*`,`\\*/`),ce=ae(`#`,`$`),le=Object.freeze({__proto__:null,APOS_STRING_MODE:E,BACKSLASH_ESCAPE:re,BINARY_NUMBER_MODE:{scope:`number`,begin:te,relevance:0},BINARY_NUMBER_RE:te,COMMENT:ae,C_BLOCK_COMMENT_MODE:se,C_LINE_COMMENT_MODE:oe,C_NUMBER_MODE:{scope:`number`,begin:ee,relevance:0},C_NUMBER_RE:ee,END_SAME_AS_BEGIN:function(e){return Object.assign(e,{"on:begin":(e,t)=>{t.data._beginMatch=e[1]},"on:end":(e,t)=>{t.data._beginMatch!==e[1]&&t.ignoreMatch()}})},HASH_COMMENT_MODE:ce,IDENT_RE:C,MATCH_NOTHING_RE:S,METHOD_GUARD:{begin:`\\.\\s*[a-zA-Z_]\\w*`,relevance:0},NUMBER_MODE:{scope:`number`,begin:T,relevance:0},NUMBER_RE:T,PHRASAL_WORDS_MODE:ie,QUOTE_STRING_MODE:D,REGEXP_MODE:{scope:`regexp`,begin:/\/(?=[^/\n]*\/)/,end:/\/[gimuy]*/,contains:[re,{begin:/\[/,end:/\]/,relevance:0,contains:[re]}]},RE_STARTERS_RE:`!|!=|!==|%|%=|&|&&|&=|\\*|\\*=|\\+|\\+=|,|-|-=|/=|/|:|;|<<|<<=|<=|<|===|==|=|>>>=|>>=|>=|>>>|>>|>|\\?|\\[|\\{|\\(|\\^|\\^=|\\||\\|=|\\|\\||~`,SHEBANG:ne,TITLE_MODE:{scope:`title`,begin:C,relevance:0},UNDERSCORE_IDENT_RE:w,UNDERSCORE_TITLE_MODE:{scope:`title`,begin:w,relevance:0}});function ue(e,t){e.input[e.index-1]===`.`&&t.ignoreMatch()}function de(e,t){e.className!==void 0&&(e.scope=e.className,delete e.className)}function fe(e,t){t&&e.beginKeywords&&(e.begin=`\\b(`+e.beginKeywords.split(` `).join(`|`)+`)(?!\\.)(?=\\b|\\s)`,e.__beforeBegin=ue,e.keywords=e.keywords||e.beginKeywords,delete e.beginKeywords,e.relevance===void 0&&(e.relevance=0))}function pe(e,t){Array.isArray(e.illegal)&&(e.illegal=v(...e.illegal))}function me(e,t){if(e.match){if(e.begin||e.end)throw Error(`begin & end are not supported with match`);e.begin=e.match,delete e.match}}function he(e,t){e.relevance===void 0&&(e.relevance=1)}var ge=(e,t)=>{if(!e.beforeMatch)return;if(e.starts)throw Error(`beforeMatch cannot be used with starts`);let n=Object.assign({},e);Object.keys(e).forEach(t=>{delete e[t]}),e.keywords=n.keywords,e.begin=_(n.beforeMatch,m(n.begin)),e.starts={relevance:0,contains:[Object.assign(n,{endsParent:!0})]},e.relevance=0,delete n.beforeMatch},_e=[`of`,`and`,`for`,`in`,`not`,`or`,`if`,`then`,`parent`,`list`,`value`],ve=`keyword`;function ye(e,t,n=ve){let r=Object.create(null);return typeof e==`string`?i(n,e.split(` `)):Array.isArray(e)?i(n,e):Object.keys(e).forEach(function(n){Object.assign(r,ye(e[n],t,n))}),r;function i(e,n){t&&(n=n.map(e=>e.toLowerCase())),n.forEach(function(t){let n=t.split(`|`);r[n[0]]=[e,function(e,t){return t?Number(t):+!function(e){return _e.includes(e.toLowerCase())}(e)}(n[0],n[1])]})}}var be={},O=e=>{console.error(e)},xe=(e,...t)=>{console.log(`WARN: ${e}`,...t)},Se=(e,t)=>{be[`${e}/${t}`]||(console.log(`Deprecated as of ${e}. ${t}`),be[`${e}/${t}`]=!0)},Ce=Error();function we(e,t,{key:n}){let r=0,i=e[n],a={},o={};for(let e=1;e<=t.length;e++)o[e+r]=i[e],a[e+r]=!0,r+=y(t[e-1]);e[n]=o,e[n]._emit=a,e[n]._multi=!0}function Te(e){e.scope&&typeof e.scope==`object`&&e.scope!==null&&(e.beginScope=e.scope,delete e.scope),typeof e.beginScope==`string`&&(e.beginScope={_wrap:e.beginScope}),typeof e.endScope==`string`&&(e.endScope={_wrap:e.endScope}),function(e){if(Array.isArray(e.begin)){if(e.skip||e.excludeBegin||e.returnBegin)throw O(`skip, excludeBegin, returnBegin not compatible with beginScope: {}`),Ce;if(typeof e.beginScope!=`object`||e.beginScope===null)throw O(`beginScope must be object`),Ce;we(e,e.begin,{key:`beginScope`}),e.begin=x(e.begin,{joinWith:``})}}(e),function(e){if(Array.isArray(e.end)){if(e.skip||e.excludeEnd||e.returnEnd)throw O(`skip, excludeEnd, returnEnd not compatible with endScope: {}`),Ce;if(typeof e.endScope!=`object`||e.endScope===null)throw O(`endScope must be object`),Ce;we(e,e.end,{key:`endScope`}),e.end=x(e.end,{joinWith:``})}}(e)}function Ee(e){return e?e.endsWithParent||Ee(e.starts):!1}var et=`11.13.0`,tt=class extends Error{constructor(e,t){super(e),this.name=`HTMLInjectionError`,this.html=t}},nt=r,rt=i,it=Symbol(`nomatch`),at=7,k=function(e){let t=Object.create(null),r=Object.create(null),o=[],s=!0,c=`Could not find the language '{}', did you forget to load/include a language module?`,l={disableAutodetect:!0,name:`Plain text`,contains:[]},u={ignoreUnescapedHTML:!1,throwUnescapedHTML:!1,noHighlightRe:/^(no-?highlight)$/i,languageDetectRe:/\blang(?:uage)?-([\w-]+)\b/i,classPrefix:`hljs-`,cssSelector:`pre code`,languages:null,__emitter:f};function d(e){return u.noHighlightRe.test(e)}function b(e,t,n){let r=``,i=``;typeof t==`object`?(r=e,n=t.ignoreIllegals,i=t.language):(Se(`10.7.0`,`highlight(lang, code, ...args) has been deprecated.`),Se(`10.7.0`,`Please use highlight(code, options) instead.
 https://github.com/highlightjs/highlight.js/issues/2277`),i=e,r=t),n===void 0&&(n=!0);let a={code:r,language:i};D(`before:highlight`,a);let o=a.result?a.result:S(a.language,a.code,n);return o.code=a.code,D(`after:highlight`,o),o}function S(e,r,a,o){let l=Object.create(null);function d(e,t){return e.keywords[t]}function f(){if(!D.keywords){ae.addText(oe);return}let e=0;D.keywordPatternRe.lastIndex=0;let t=D.keywordPatternRe.exec(oe),n=``;for(;t;){n+=oe.substring(e,t.index);let r=ee.case_insensitive?t[0].toLowerCase():t[0],i=d(D,r);if(i){let[e,a]=i;if(ae.addText(n),n=``,l[r]=(l[r]||0)+1,l[r]<=at&&(se+=a),e.startsWith(`_`))n+=t[0];else{let n=ee.classNameAliases[e]||e;h(t[0],n)}}else n+=t[0];e=D.keywordPatternRe.lastIndex,t=D.keywordPatternRe.exec(oe)}n+=oe.substring(e),ae.addText(n)}function m(){D.subLanguage==null?f():function(){if(oe===``)return;let e=null;if(typeof D.subLanguage==`string`){if(!t[D.subLanguage]){ae.addText(oe);return}e=S(D.subLanguage,oe,!0,ie[D.subLanguage]),ie[D.subLanguage]=e._top}else e=C(oe,D.subLanguage.length?D.subLanguage:null);D.relevance>0&&(se+=e.relevance),ae.__addSublanguage(e._emitter,e.language)}(),oe=``}function h(e,t){e!==``&&(ae.startScope(t),ae.addText(e),ae.endScope())}function g(e,t){let n=1,r=t.length-1;for(;n<=r;){if(!e._emit[n]){n++;continue}let r=ee.classNameAliases[e[n]]||e[n],i=t[n];r?h(i,r):(oe=i,f(),oe=``),n++}}function _(e,t){return e.scope&&typeof e.scope==`string`&&ae.openNode(ee.classNameAliases[e.scope]||e.scope),e.beginScope&&(e.beginScope._wrap?(h(oe,ee.classNameAliases[e.beginScope._wrap]||e.beginScope._wrap),oe=``):e.beginScope._multi&&(g(e.beginScope,t),oe=``)),E.push(e),D=e}function v(e,t,r){let i=E[e],a=function(e,t){let n=e&&e.exec(t);return n&&n.index===0}(i.endRe,r);if(a){if(i[`on:end`]){let e=new n(i);i[`on:end`](t,e),e.isMatchIgnored&&(a=!1)}if(a){for(;E[e].endsParent&&e>0;)e--;return e}}return i.endsWithParent&&e>0?v(e-1,t,r):null}function b(e){return D.matcher.regexIndex===0?(oe+=e[0],1):(ue=!0,0)}let w={};function T(t,i){let o=i&&i[0];if(oe+=t,o==null)return m(),0;if(w.type===`begin`&&i.type===`end`&&w.index===i.index&&o===``){if(oe+=r.slice(i.index,i.index+1),!s){let t=Error(`0 width match regex (${e})`);throw t.languageName=e,t.badRule=w.rule,t}return 1}if(w=i,i.type===`begin`)return function(e){let t=e[0],r=e.rule,i=new n(r),a=[r.__beforeBegin,r[`on:begin`]];for(let n of a)if(n&&(n(e,i),i.isMatchIgnored))return b(t);return r.skip?oe+=t:(r.excludeBegin&&(oe+=t),m(),!r.returnBegin&&!r.excludeBegin&&(oe=t)),_(r,e),r.returnBegin?0:t.length}(i);if(i.type===`illegal`&&!a){let e=Error(`Illegal lexeme "`+o+`" for mode "`+(D.scope||`<unnamed>`)+`"`);throw e.mode=D,e}if(i.type===`end`){let e=function(e){let t=e[0],n=r.substring(e.index),i=v(E.length-1,e,n);if(i===null)return it;let a=E[i],o=D;for(D.endScope&&D.endScope._wrap?(m(),h(t,D.endScope._wrap)):D.endScope&&D.endScope._multi?(m(),g(D.endScope,e)):o.skip?oe+=t:(o.returnEnd||o.excludeEnd||(oe+=t),m(),o.excludeEnd&&(oe=t));E.length>i;)D.scope&&ae.closeNode(),!D.skip&&!D.subLanguage&&(se+=D.relevance),E.pop(),D=E[E.length-1];return a.starts&&_(a.starts,e),o.returnEnd?0:t.length}(i);if(e!==it)return e}if(i.type===`illegal`&&o===``)return i.index===r.length||(oe+=`
 `),1;if(le>1e5&&le>i.index*3)throw Error(`potential infinite loop, way more iterations than matches`);return oe+=o,o.length}let ee=ne(e);if(!ee)throw O(c.replace(`{}`,e)),Error(`Unknown language: "`+e+`"`);let te=function(e){function t(t,n){return new RegExp(p(t),`m`+(e.case_insensitive?`i`:``)+(e.unicodeRegex?`u`:``)+(n?`g`:``))}class n{constructor(){this.matchIndexes={},this.regexes=[],this.matchAt=1,this.position=0}addRule(e,t){t.position=this.position++,this.matchIndexes[this.matchAt]=t,this.regexes.push([t,e]),this.matchAt+=y(e)+1}compile(){this.regexes.length===0&&(this.exec=()=>null);let e=this.regexes.map(e=>e[1]);this.matcherRe=t(x(e,{joinWith:`|`}),!0),this.lastIndex=0}exec(e){this.matcherRe.lastIndex=this.lastIndex;let t=this.matcherRe.exec(e);if(!t)return null;let n=t.findIndex((e,t)=>t>0&&e!==void 0),r=this.matchIndexes[n];return t.splice(0,n),Object.assign(t,r)}}class r{constructor(){this.rules=[],this.multiRegexes=[],this.count=0,this.lastIndex=0,this.regexIndex=0}getMatcher(e){if(this.multiRegexes[e])return this.multiRegexes[e];let t=new n;return this.rules.slice(e).forEach(([e,n])=>t.addRule(e,n)),t.compile(),this.multiRegexes[e]=t,t}resumingScanAtSamePosition(){return this.regexIndex!==0}considerAll(){this.regexIndex=0}addRule(e,t){this.rules.push([e,t]),t.type===`begin`&&this.count++}exec(e){let t=this.getMatcher(this.regexIndex);t.lastIndex=this.lastIndex;let n=t.exec(e);if(this.resumingScanAtSamePosition()&&!(n&&n.index===this.lastIndex)){let t=this.getMatcher(0);t.lastIndex=this.lastIndex+1,n=t.exec(e)}return n&&(this.regexIndex+=n.position+1,this.regexIndex===this.count&&this.considerAll()),n}}function a(n,o){let s=n;if(n.isCompiled)return s;[de,me,Te,ge].forEach(e=>e(n,o)),e.compilerExtensions.forEach(e=>e(n,o)),n.__beforeBegin=null,[fe,pe,he].forEach(e=>e(n,o)),n.isCompiled=!0;let c=null;return typeof n.keywords==`object`&&n.keywords.$pattern&&(n.keywords=Object.assign({},n.keywords),c=n.keywords.$pattern,delete n.keywords.$pattern),c||=/\w+/,n.keywords&&=ye(n.keywords,e.case_insensitive),s.keywordPatternRe=t(c,!0),o&&(n.begin||=/\B|\b/,s.beginRe=t(s.begin),!n.end&&!n.endsWithParent&&(n.end=/\B|\b/),n.end&&(s.endRe=t(s.end)),s.terminatorEnd=p(s.end)||``,n.endsWithParent&&o.terminatorEnd&&(s.terminatorEnd+=(n.end?`|`:``)+o.terminatorEnd)),n.illegal&&(s.illegalRe=t(n.illegal)),n.contains||=[],n.contains=[].concat(...n.contains.map(function(e){return function(e){return e.variants&&!e.cachedVariants&&(e.cachedVariants=e.variants.map(function(t){return i(e,{variants:null},t)})),e.cachedVariants?e.cachedVariants:Ee(e)?i(e,{starts:e.starts?i(e.starts):null}):Object.isFrozen(e)?i(e):e}(e===`self`?n:e)})),n.contains.forEach(function(e){a(e,s)}),n.starts&&a(n.starts,o),s.matcher=function(e){let t=new r;return e.contains.forEach(e=>t.addRule(e.begin,{rule:e,type:`begin`})),e.terminatorEnd&&t.addRule(e.terminatorEnd,{type:`end`}),e.illegal&&t.addRule(e.illegal,{type:`illegal`}),t}(s),s}if(e.compilerExtensions||=[],e.contains&&e.contains.includes(`self`))throw Error("ERR: contains `self` is not supported at the top-level of a language.  See documentation.");return e.classNameAliases=i(e.classNameAliases||{}),a(e)}(ee),re=``,E=o?o.slice():[te],D=E[E.length-1],ie={},ae=new u.__emitter(u);for(let e=1;e<E.length;e++){let t=E[e].scope;t&&ae.openNode(t)}let oe=``,se=0,ce=0,le=0,ue=!1;try{if(ee.__emitTokens)ee.__emitTokens(r,ae);else{for(D.matcher.considerAll();;){le++,ue?ue=!1:D.matcher.considerAll(),D.matcher.lastIndex=ce;let e=D.matcher.exec(r);if(!e)break;let t=T(r.substring(ce,e.index),e);ce=e.index+t}T(r.substring(ce))}return ae.finalize(),re=ae.toHTML(),{language:e,value:re,relevance:se,illegal:!1,_emitter:ae,_top:E}}catch(t){if(t.message&&t.message.includes(`Illegal`))return{language:e,value:nt(r),illegal:!0,relevance:0,_illegalBy:{message:t.message,index:ce,context:r.slice(ce-100,ce+100),mode:t.mode,resultSoFar:re},_emitter:ae};if(s)return{language:e,value:nt(r),illegal:!1,relevance:0,errorRaised:t,_emitter:ae,_top:E};throw t}}function C(e,n){var r;n=n||u.languages||Object.keys(t);let i=((r={value:nt(e),illegal:!1,relevance:0,_top:[l],_emitter:new u.__emitter(u)})._emitter.addText(e),r),a=n.filter(ne).filter(E).map(t=>S(t,e,!1));a.unshift(i);let[o,s]=a.sort((e,t)=>{if(e.relevance!==t.relevance)return t.relevance-e.relevance;if(e.language&&t.language){if(ne(e.language).supersetOf===t.language)return 1;if(ne(t.language).supersetOf===e.language)return-1}return 0}),c=o;return c.secondBest=s,c}function w(e){let t=null,n=function(e){let t=e.className+` `;t+=e.parentNode?e.parentNode.className:``;let n=u.languageDetectRe.exec(t);if(n){let t=ne(n[1]);return t||(xe(c.replace(`{}`,n[1])),xe(`Falling back to no-highlight mode for this block.`,e)),t?n[1]:`no-highlight`}return t.split(/\s+/).find(e=>d(e)||ne(e))}(e);if(d(n))return;if(D(`before:highlightElement`,{el:e,language:n}),e.dataset.highlighted){console.log("Element previously highlighted. To highlight again, first unset `dataset.highlighted`.",e);return}if(e.children.length>0&&(u.ignoreUnescapedHTML||(console.warn(`One of your code blocks includes unescaped HTML. This is a potentially serious security risk.`),console.warn(`https://github.com/highlightjs/highlight.js/wiki/security`),console.warn(`The element with unescaped HTML:`),console.warn(e)),u.throwUnescapedHTML))throw new tt(`One of your code blocks includes unescaped HTML.`,e.innerHTML);t=e;let i=t.textContent,a=n?b(i,{language:n,ignoreIllegals:!0}):C(i);e.innerHTML=a.value,e.dataset.highlighted=`yes`,function(e,t,n){let i=t&&r[t]||n;e.classList.add(`hljs`),e.classList.add(`language-${i}`)}(e,n,a.language),e.result={language:a.language,re:a.relevance,relevance:a.relevance},a.secondBest&&(e.secondBest={language:a.secondBest.language,relevance:a.secondBest.relevance}),D(`after:highlightElement`,{el:e,result:a,text:i})}let T=()=>{te(),Se(`10.6.0`,`initHighlighting() deprecated.  Use highlightAll() now.`)},ee=!1;function te(e){let t=e&&e.root||document;t===document&&document.readyState===`loading`?(ee||window.addEventListener(`DOMContentLoaded`,function(){te(e)},!1),ee=!0):t.querySelectorAll(u.cssSelector).forEach(w)}function ne(e){return e=(e||``).toLowerCase(),t[e]||t[r[e]]}function re(e,{languageName:t}){typeof e==`string`&&(e=[e]),e.forEach(e=>{r[e.toLowerCase()]=t})}function E(e){let t=ne(e);return t&&!t.disableAutodetect}function D(e,t){let n=e;o.forEach(function(e){e[n]&&e[n](t)})}Object.assign(e,{highlight:b,highlightAuto:C,highlightAll:te,highlightElement:w,highlightBlock:function(e){return Se(`10.7.0`,`highlightBlock will be removed entirely in v12.0`),Se(`10.7.0`,`Please use highlightElement now.`),w(e)},configure:function(e){u=rt(u,e)},initHighlighting:T,initHighlightingOnLoad:function(){te(),Se(`10.6.0`,`initHighlightingOnLoad() deprecated.  Use highlightAll() now.`)},registerLanguage:function(n,r){let i=null;try{i=r(e)}catch(e){if(O(`Language definition for '{}' could not be registered.`.replace(`{}`,n)),s)O(e);else throw e;i=l}i.name||(i.name=n),t[n]=i,i.rawDefinition=r.bind(null,e),i.aliases&&re(i.aliases,{languageName:n})},unregisterLanguage:function(e){delete t[e];for(let t of Object.keys(r))r[t]===e&&delete r[t]},listLanguages:function(){return Object.keys(t)},getLanguage:ne,registerAliases:re,autoDetection:E,inherit:rt,addPlugin:function(e){(function(e){e[`before:highlightBlock`]&&!e[`before:highlightElement`]&&(e[`before:highlightElement`]=t=>{e[`before:highlightBlock`](Object.assign({block:t.el},t))}),e[`after:highlightBlock`]&&!e[`after:highlightElement`]&&(e[`after:highlightElement`]=t=>{e[`after:highlightBlock`](Object.assign({block:t.el},t))})})(e),o.push(e)},removePlugin:function(e){let t=o.indexOf(e);t!==-1&&o.splice(t,1)}}),e.debugMode=function(){s=!1},e.safeMode=function(){s=!0},e.versionString=et,e.regex={concat:_,lookahead:m,either:v,optional:g,anyNumberOfTimes:h};for(let e in le)typeof le[e]==`object`&&a(le[e]);return Object.assign(e,le),e},A=k({});A.newInstance=()=>k({}),t.exports=A,A.HighlightJS=A,A.default=A}))()).default,M=class e extends Error{constructor(t,n){var r=`KaTeX parse error: `+t,i,a,o=n&&n.loc;if(o&&o.start<=o.end){var s=o.lexer.input;i=o.start,a=o.end,i===s.length?r+=` at end of input: `:r+=` at position `+(i+1)+`: `;var c=s.slice(i,a).replace(/[^]/g,`$&̲`),l=i>15?`…`+s.slice(i-15,i):s.slice(0,i),u=a+15<s.length?s.slice(a,a+15)+`…`:s.slice(a);r+=l+c+u}super(r),this.name=`ParseError`,this.position=void 0,this.length=void 0,this.rawMessage=void 0,Object.setPrototypeOf(this,e.prototype),this.position=i,i!=null&&a!=null&&(this.length=a-i),this.rawMessage=t}},wr=/([A-Z])/g,Tr=e=>e.replace(wr,`-$1`).toLowerCase(),Er={"&":`&amp;`,">":`&gt;`,"<":`&lt;`,'"':`&quot;`,"'":`&#x27;`},ei=/[&><"']/g,ti=e=>String(e).replace(ei,e=>Er[e]),ni=e=>e.type===`ordgroup`||e.type===`color`?e.body.length===1?ni(e.body[0]):e:e.type===`font`?ni(e.body):e,ri=new Set([`mathord`,`textord`,`atom`]),ii=e=>ri.has(ni(e).type),ai=e=>{var t=/^[\x00-\x20]*([^\\/#?]*?)(:|&#0*58|&#x0*3a|&colon)/i.exec(e);return t?t[2]!==`:`||!/^[a-zA-Z][a-zA-Z0-9+\-.]*$/.test(t[1])?null:t[1].toLowerCase():`_relative`},oi={displayMode:{type:`boolean`,description:`Render math in display mode, which puts the math in display style (so \\int and \\sum are large, for example), and centers the math on the page on its own line.`,cli:`-d, --display-mode`},output:{type:{enum:[`htmlAndMathml`,`html`,`mathml`]},description:`Determines the markup language of the output.`,cli:`-F, --format <type>`},leqno:{type:`boolean`,description:`Render display math in leqno style (left-justified tags).`},fleqn:{type:`boolean`,description:`Render display math flush left.`},throwOnError:{type:`boolean`,default:!0,cli:`-t, --no-throw-on-error`,cliDescription:`Render errors (in the color given by --error-color) instead of throwing a ParseError exception when encountering an error.`},errorColor:{type:`string`,default:`#cc0000`,cli:`-c, --error-color <color>`,cliDescription:`A color string given in the format 'rgb' or 'rrggbb' (no #). This option determines the color of errors rendered by the -t option.`,cliProcessor:e=>`#`+e},macros:{type:`object`,cli:`-m, --macro <def>`,cliDescription:`Define custom macro of the form '\\foo:expansion' (use multiple -m arguments for multiple macros).`,cliDefault:[],cliProcessor:(e,t)=>(t.push(e),t)},minRuleThickness:{type:`number`,description:"Specifies a minimum thickness, in ems, for fraction lines, `\\sqrt` top lines, `{array}` vertical lines, `\\hline`, `\\hdashline`, `\\underline`, `\\overline`, and the borders of `\\fbox`, `\\boxed`, and `\\fcolorbox`.",processor:e=>Math.max(0,e),cli:`--min-rule-thickness <size>`,cliProcessor:parseFloat},colorIsTextColor:{type:`boolean`,description:`Makes \\color behave like LaTeX's 2-argument \\textcolor, instead of LaTeX's one-argument \\color mode change.`,cli:`-b, --color-is-text-color`},strict:{type:[{enum:[`warn`,`ignore`,`error`]},`boolean`,`function`],description:`Turn on strict / LaTeX faithfulness mode, which throws an error if the input uses features that are not supported by LaTeX.`,cli:`-S, --strict`,cliDefault:!1},trust:{type:[`boolean`,`function`],description:`Trust the input, enabling all HTML features such as \\url.`,cli:`-T, --trust`},maxSize:{type:`number`,default:1/0,description:`If non-zero, all user-specified sizes, e.g. in \\rule{500em}{500em}, will be capped to maxSize ems. Otherwise, elements and spaces can be arbitrarily large`,processor:e=>Math.max(0,e),cli:`-s, --max-size <n>`,cliProcessor:parseInt},maxExpand:{type:`number`,default:1e3,description:`Limit the number of macro expansions to the specified number, to prevent e.g. infinite macro loops. If set to Infinity, the macro expander will try to fully expand as in LaTeX.`,processor:e=>Math.max(0,e),cli:`-e, --max-expand <n>`,cliProcessor:e=>e===`Infinity`?1/0:parseInt(e)},globalGroup:{type:`boolean`,cli:!1}};function si(e,t,n,r){var i=Object.prototype.hasOwnProperty.call(n,t)?n[t]:void 0,a=Object.prototype.hasOwnProperty.call(r,`processor`)?r.processor:void 0;e[t]=i===void 0?Object.prototype.hasOwnProperty.call(r,`default`)&&r.default!==void 0?r.default:function(e){if(typeof e!=`string`)return e.enum[0];switch(e){case`boolean`:return!1;case`string`:return``;case`number`:return 0;case`object`:return{};default:throw Error(`Unexpected schema type; settings must declare an explicit default.`)}}(Array.isArray(r.type)?r.type[0]:r.type):a?a(i):i}var ci=class{constructor(e){e===void 0&&(e={}),this.displayMode=void 0,this.output=void 0,this.leqno=void 0,this.fleqn=void 0,this.throwOnError=void 0,this.errorColor=void 0,this.macros=void 0,this.minRuleThickness=void 0,this.colorIsTextColor=void 0,this.strict=void 0,this.trust=void 0,this.maxSize=void 0,this.maxExpand=void 0,this.globalGroup=void 0,e||={};for(var t of Object.keys(oi)){var n=oi[t];n&&si(this,t,e,n)}}isTrusted(e){if(`url`in e&&e.url&&!e.protocol){var t=ai(e.url);if(t==null)return!1;e.protocol=t}return!!(typeof this.trust==`function`?this.trust(e):this.trust)}},li=class{constructor(e,t,n){this.id=void 0,this.size=void 0,this.cramped=void 0,this.id=e,this.size=t,this.cramped=n}sup(){return ui[di[this.id]]}sub(){return ui[fi[this.id]]}fracNum(){return ui[pi[this.id]]}fracDen(){return ui[mi[this.id]]}cramp(){return ui[hi[this.id]]}text(){return ui[gi[this.id]]}isTight(){return this.size>=2}},ui=[new li(0,0,!1),new li(1,0,!0),new li(2,1,!1),new li(3,1,!0),new li(4,2,!1),new li(5,2,!0),new li(6,3,!1),new li(7,3,!0)],di=[4,5,4,5,6,7,6,7],fi=[5,5,5,5,7,7,7,7],pi=[2,3,4,5,6,7,6,7],mi=[3,3,5,5,7,7,7,7],hi=[1,1,3,3,5,5,7,7],gi=[0,1,2,3,2,3,2,3],N={DISPLAY:ui[0],TEXT:ui[2],SCRIPT:ui[4],SCRIPTSCRIPT:ui[6]},_i=[{name:`latin`,blocks:[[256,591],[768,879]]},{name:`cyrillic`,blocks:[[1024,1279]]},{name:`armenian`,blocks:[[1328,1423]]},{name:`brahmic`,blocks:[[2304,4255]]},{name:`georgian`,blocks:[[4256,4351]]},{name:`cjk`,blocks:[[12288,12543],[19968,40879],[65280,65376]]},{name:`hangul`,blocks:[[44032,55215]]}],vi=[];_i.forEach(e=>e.blocks.forEach(e=>vi.push(...e)));function yi(e){for(var t=0;t<vi.length;t+=2)if(e>=vi[t]&&e<=vi[t+1])return!0;return!1}var bi=e=>e+` `+e,xi=80,Si=function(e,t){return`M95,`+(622+e+t)+`
@@ -4356,4 +5356,10 @@ ${e}</tr>
 `}tablecell(e){let t=this.parser.parseInline(e.tokens),n=e.header?`th`:`td`;return(e.align?`<${n} align="${e.align}">`:`<${n}>`)+t+`</${n}>
 `}strong({tokens:e}){return`<strong>${this.parser.parseInline(e)}</strong>`}em({tokens:e}){return`<em>${this.parser.parseInline(e)}</em>`}codespan({text:e}){return`<code>${n0(e,!0)}</code>`}br(e){return`<br>`}del({tokens:e}){return`<del>${this.parser.parseInline(e)}</del>`}link({href:e,title:t,text:n,tokens:r,autolink:i}){let a=i?n0(n,!0):this.parser.parseInline(r),o=r0(e);if(o===null)return a;e=n0(o,i);let s=`<a href="`+e+`"`;return t&&(s+=` title="`+n0(t)+`"`),s+=`>`+a+`</a>`}image({href:e,title:t,text:n,tokens:r}){r&&(n=this.parser.parseInline(mv(r),this.parser.textRenderer));let i=r0(e);if(i===null)return n0(n);e=i;let a=`<img src="${n0(e)}" alt="${n0(n)}"`;return t&&(a+=` title="${n0(t)}"`),a+=`>`}text(e){return`tokens`in e&&e.tokens?this.parser.parseInline(e.tokens):`escaped`in e&&e.escaped?e.text:n0(e.text)}},gv=class{parser;strong({text:e,tokens:t}){return t?this.parser.parseInline(t,this):e}em({text:e,tokens:t}){return t?this.parser.parseInline(t,this):e}codespan({text:e}){return e}del({text:e,tokens:t}){return t?this.parser.parseInline(t,this):e}html({text:e}){return e}text({text:e}){return e}link({text:e,tokens:t}){return t?this.parser.parseInline(t,this):e}image({text:e,tokens:t}){return t?this.parser.parseInline(t,this):e}br(){return`
 `}checkbox({raw:e}){return e}},_v=class e{options;renderer;textRenderer;constructor(e){this.options=e||ah,this.options.renderer=this.options.renderer||new hv,this.renderer=this.options.renderer,this.renderer.options=this.options,this.renderer.parser=this,this.textRenderer=new gv,this.textRenderer.parser=this}static parse(t,n){return new e(n).parse(t)}static parseInline(t,n){return new e(n).parseInline(t)}parse(e){this.renderer.parser=this;let t=``;for(let n=0;n<e.length;n++){let r=e[n],i=this.options.extensions?.renderers;if(i&&Object.hasOwn(i,r.type)&&i[r.type]){let e=i[r.type].call({parser:this},r);if(e!==!1||![`space`,`hr`,`heading`,`code`,`table`,`blockquote`,`list`,`checkbox`,`html`,`def`,`paragraph`,`text`].includes(r.type)){t+=e===!1?``:e??``;continue}}switch(r.type){case`space`:t+=this.renderer.space(r);break;case`hr`:t+=this.renderer.hr(r);break;case`heading`:t+=this.renderer.heading(r);break;case`code`:t+=this.renderer.code(r);break;case`table`:t+=this.renderer.table(r);break;case`blockquote`:t+=this.renderer.blockquote(r);break;case`list`:t+=this.renderer.list(r);break;case`checkbox`:t+=this.renderer.checkbox(r);break;case`html`:t+=this.renderer.html(r);break;case`def`:t+=this.renderer.def(r);break;case`paragraph`:t+=this.renderer.paragraph(r);break;case`text`:t+=this.renderer.text(r);break;default:{let e=`Token with "`+r.type+`" type was not found.`;if(this.options.silent)return console.error(e),``;throw Error(e)}}}return t}parseInline(e,t=this.renderer){t.parser=this;let n=``;for(let r=0;r<e.length;r++){let i=e[r],a=this.options.extensions?.renderers;if(a&&Object.hasOwn(a,i.type)&&a[i.type]){let e=a[i.type].call({parser:this},i);if(e!==!1||![`escape`,`html`,`link`,`image`,`checkbox`,`strong`,`em`,`codespan`,`br`,`del`,`text`].includes(i.type)){n+=e===!1?``:e??``;continue}}switch(i.type){case`escape`:n+=t.text(i);break;case`html`:n+=t.html(i);break;case`link`:n+=t.link(i);break;case`image`:n+=t.image(i);break;case`checkbox`:n+=t.checkbox(i);break;case`strong`:n+=t.strong(i);break;case`em`:n+=t.em(i);break;case`codespan`:n+=t.codespan(i);break;case`br`:n+=t.br(i);break;case`del`:n+=t.del(i);break;case`text`:n+=t.text(i);break;default:{let e=`Token with "`+i.type+`" type was not found.`;if(this.options.silent)return console.error(e),``;throw Error(e)}}}return n}},vv=class{options;block;constructor(e){this.options=e||ah}static passThroughHooks=new Set([`preprocess`,`postprocess`,`processAllTokens`,`emStrongMask`]);static passThroughHooksRespectAsync=new Set([`preprocess`,`postprocess`,`processAllTokens`]);preprocess(e){return e}postprocess(e){return e}processAllTokens(e){return e}emStrongMask(e){return e}provideLexer(e=this.block){return e?pv.lex:pv.lexInline}provideParser(e=this.block){return e?_v.parse:_v.parseInline}},yv=new Set([`options`,`parser`]),bv=new Set([`options`,`rules`,`lexer`]),xv=new Set([`options`,`block`]);function Sv(e,t){if(Array.isArray(t))for(let n=0;n<t.length;n++)e.push(t[n]);else e.push(t)}var Cv=class{#e=0;defaults=ih();options=this.setOptions;parse=this.#t(!0);parseInline=this.#t(!1);Parser=_v;Renderer=hv;TextRenderer=gv;Lexer=pv;Tokenizer=Z;Hooks=vv;constructor(...e){this.use(...e)}walkTokens(e,t){return this.walkTokensWithExtensions(e,t,this.defaults.extensions)}walkTokensWithExtensions(e,t,n){let r=[];for(let i of e)switch(Sv(r,t.call(this,i)),i.type){case`table`:{let e=i;for(let i of e.header)Sv(r,this.walkTokensWithExtensions(i.tokens,t,n));for(let i of e.rows)for(let e of i)Sv(r,this.walkTokensWithExtensions(e.tokens,t,n));break}case`list`:{let e=i;Sv(r,this.walkTokensWithExtensions(e.items,t,n));break}default:{let e=i,a=n?.childTokens&&Object.hasOwn(n.childTokens,e.type)?n.childTokens[e.type]:void 0;a?a.forEach(i=>{if(e[i]){let a=e[i].flat(1/0);Sv(r,this.walkTokensWithExtensions(a,t,n))}}):e.tokens&&Sv(r,this.walkTokensWithExtensions(e.tokens,t,n))}}return r}use(...e){let t=this.defaults.extensions||{renderers:Object.create(null),childTokens:Object.create(null)};return e.forEach(e=>{let n={...e};if(n.async=this.defaults.async||n.async||!1,e.extensions&&(e.extensions.forEach(e=>{if(!e.name)throw Error(`extension name required`);if(`renderer`in e&&e.renderer){let n=e.renderer,r=t.renderers[e.name];r?t.renderers[e.name]=function(...e){let t=n.apply(this,e);return t===!1&&(t=r.apply(this,e)),t}:t.renderers[e.name]=n}if(`tokenizer`in e&&e.tokenizer){if(!e.level||e.level!==`block`&&e.level!==`inline`)throw Error(`extension level must be 'block' or 'inline'`);let n=t[e.level];n?n.unshift(e.tokenizer):t[e.level]=[e.tokenizer],e.start&&(e.level===`block`?t.startBlock?t.startBlock.push(e.start):t.startBlock=[e.start]:e.level===`inline`&&(t.startInline?t.startInline.push(e.start):t.startInline=[e.start]))}`childTokens`in e&&e.childTokens&&(t.childTokens[e.name]=e.childTokens)}),n.extensions=t),e.renderer){let t=this.defaults.renderer||new hv(this.defaults);for(let n in e.renderer){if(!(n in t)||n in Object.prototype)throw Error(`renderer '${n}' does not exist`);if(yv.has(n))continue;let r=n,i=e.renderer[r];if(i===void 0)continue;let a=t[r];t[r]=(...e)=>{let n=i.apply(t,e);return n===!1&&(n=a.apply(t,e)),n===!1?``:n??``}}n.renderer=t}if(e.tokenizer){let t=this.defaults.tokenizer||new Z(this.defaults);for(let n in e.tokenizer){if(!(n in t)||n in Object.prototype)throw Error(`tokenizer '${n}' does not exist`);if(bv.has(n))continue;let r=n,i=e.tokenizer[r];if(i===void 0)continue;let a=t[r];t[r]=(...e)=>{let n=i.apply(t,e);return n===!1&&(n=a.apply(t,e)),n}}n.tokenizer=t}if(e.hooks){let t=this.defaults.hooks||new vv;for(let n in e.hooks){if(!(n in t)||n in Object.prototype)throw Error(`hook '${n}' does not exist`);if(xv.has(n))continue;let r=n,i=e.hooks[r];if(i===void 0)continue;let a=t[r];if(vv.passThroughHooks.has(n)){let e=vv.passThroughHooksRespectAsync.has(n);t[r]=function(n){let r=(this&&typeof this==`object`?`options`in this&&this.options?this:`lexer`in this?this.lexer?.options?.hooks:void 0:void 0)??t;if(e&&r.options.async)return(async()=>{let e=await i.call(r,n);return a.call(r,e)})();let o=i.call(r,n);return a.call(r,o)}}else t[r]=function(...e){let n=this&&typeof this==`object`&&this.options?this:t;if(n.options.async)return(async()=>{let t=await i.apply(n,e);return t===!1&&(t=await a.apply(n,e)),t})();let r=i.apply(n,e);return r===!1&&(r=a.apply(n,e)),r}}n.hooks=t}if(e.walkTokens){let t=this.defaults.walkTokens,r=e.walkTokens;n.walkTokens=function(e){let n=[];return Sv(n,r.call(this,e)),t&&Sv(n,t.call(this,e)),n}}this.defaults={...this.defaults,...n}}),this}setOptions(e){return this.defaults={...this.defaults,...e},this}lexer(e,t){return pv.lex(e,t??this.defaults)}parser(e,t){return _v.parse(e,t??this.defaults)}#t(e){return(t,n)=>{let r={...n},i={...this.defaults,...r},a=this.#n(!!i.silent,!!i.async);if(this.defaults.async===!0&&r.async===!1)return a(Error(`marked(): The async option was set to true by an extension. Remove async: false from the parse options object to return a Promise.`));if(typeof t>`u`||t===null)return a(Error(`marked(): input parameter is undefined or null`));if(typeof t!=`string`)return a(Error(`marked(): input parameter is of type `+Object.prototype.toString.call(t)+`, string expected`));if(i.hooks&&((i.async||this.#e||i.hooks!==this.defaults.hooks)&&Object.getPrototypeOf(i.hooks)===vv.prototype&&(i.hooks=Object.assign(Object.create(vv.prototype),i.hooks)),i.hooks.options=i,i.hooks.block=e),i.async)return(async()=>{let n=i.hooks?await i.hooks.preprocess(t):t,r=await(i.hooks?await i.hooks.provideLexer(e):e?pv.lex:pv.lexInline)(n,i),a=i.hooks?await i.hooks.processAllTokens(r):r;i.walkTokens&&await Promise.all(this.walkTokensWithExtensions(a,i.walkTokens,i.extensions));let o=await(i.hooks?await i.hooks.provideParser(e):e?_v.parse:_v.parseInline)(a,i);return i.hooks?await i.hooks.postprocess(o):o})().catch(a);let o=i.hooks;try{o&&(this.#e++,t=o.preprocess(t));let n=(i.hooks?i.hooks.provideLexer(e):e?pv.lex:pv.lexInline)(t,i);i.hooks&&(n=i.hooks.processAllTokens(n)),i.walkTokens&&this.walkTokensWithExtensions(n,i.walkTokens,i.extensions);let r=(i.hooks?i.hooks.provideParser(e):e?_v.parse:_v.parseInline)(n,i);return i.hooks&&(r=i.hooks.postprocess(r)),r}catch(e){return a(e)}finally{o&&this.#e--}}}#n(e,t){return n=>{let r=n instanceof Error?n:Error(String(n)),i=r.message+`
-Please report this to https://github.com/markedjs/marked.`;if(e){let e=`<p>An error occurred:</p><pre>`+n0(i,!0)+`</pre>`;return t?Promise.resolve(e):e}try{r.message=i}catch{}if(t)return Promise.reject(r);throw r}}},wv=new Cv;function Tv(e,t){return wv.parse(e,t)}Tv.options=Tv.setOptions=function(e){return wv.setOptions(e),Tv.defaults=wv.defaults,oh(Tv.defaults),Tv},Tv.getDefaults=ih,Tv.defaults=ah,Tv.use=function(...e){return wv.use(...e),Tv.defaults=wv.defaults,oh(Tv.defaults),Tv},Tv.walkTokens=function(e,t){return wv.walkTokens(e,t)},Tv.parseInline=function(e,t){return wv.parseInline(e,t)},Tv.Parser=_v,Tv.parser=_v.parse,Tv.Renderer=hv,Tv.TextRenderer=gv,Tv.Lexer=pv,Tv.lexer=pv.lex,Tv.Tokenizer=Z,Tv.Hooks=vv,Tv.parse=Tv,Tv.options,Tv.setOptions,Tv.walkTokens,Tv.parseInline,_v.parse,pv.lex,Cr.registerLanguage(`python`,function(e){let t=e.regex,n=/[\p{XID_Start}_]\p{XID_Continue}*/u,r=t.concat(n,`(?:`,/[ \t]*\.[ \t]*/,n,`)*`),i=t.concat(/[ \t]*/,t.either(t.concat(/(?:\.[ \t]*)*/,r,/[ \t]+/),/(?:\.[ \t]*)+/),/import\b/),a=`and.as.assert.async.await.break.case.class.continue.def.del.elif.else.except.finally.for.from.global.if.import.in.is.lambda.lazy.match.nonlocal|10.not.or.pass.raise.return.try.while.with.yield`.split(`.`),o={$pattern:/[A-Za-z]\w+|__\w+__/,keyword:a,built_in:`__import__.abs.aiter.all.anext.any.ascii.bin.bool.breakpoint.bytearray.bytes.callable.chr.classmethod.compile.complex.delattr.dict.dir.divmod.enumerate.eval.exec.filter.float.format.frozendict.frozenset.getattr.globals.hasattr.hash.help.hex.id.input.int.isinstance.issubclass.iter.len.list.locals.map.max.memoryview.min.next.object.oct.open.ord.pow.print.property.range.repr.reversed.round.sentinel.set.setattr.slice.sorted.staticmethod.str.sum.super.tuple.type.vars.zip`.split(`.`),literal:[`__debug__`,`Ellipsis`,`False`,`None`,`NotImplemented`,`True`],type:[`Any`,`Callable`,`Coroutine`,`Dict`,`List`,`Literal`,`Generic`,`Optional`,`Sequence`,`Set`,`Tuple`,`Type`,`Union`]},s={variants:[{match:[/^[ \t]{0,40}/,/>>> /],scope:{2:`meta`}},{match:/^\.\.\. /,scope:`meta`}]},c={className:`subst`,begin:/\{/,end:/\}/,keywords:o,illegal:/#/},l={begin:/:/,end:/(?=\})/,contains:[]},u={begin:/\{/,end:/\}/,keywords:o,contains:[]},d={begin:/\(/,end:/\)/,keywords:o,contains:[]},f={begin:/\[/,end:/\]/,keywords:o,contains:[]},p={begin:/\{\{/,relevance:0},m={begin:/\\[^{]/},h={begin:/\\N\{[^{}\n]*\}/},g={className:`string`,contains:[e.BACKSLASH_ESCAPE],variants:[{begin:/([uU]|[bB]|[rR]|[bB][rR]|[rR][bB])?'''/,end:/'''/,contains:[e.BACKSLASH_ESCAPE,s],relevance:10},{begin:/([uU]|[bB]|[rR]|[bB][rR]|[rR][bB])?"""/,end:/"""/,contains:[e.BACKSLASH_ESCAPE,s],relevance:10},{begin:/[fFtT]'''/,end:/'''/,contains:[h,m,s,p,c]},{begin:/[fFtT]"""/,end:/"""/,contains:[h,m,s,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])'''/,end:/'''/,contains:[m,s,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])"""/,end:/"""/,contains:[m,s,p,c]},{begin:/([uU]|[rR])'/,end:/'/,relevance:10},{begin:/([uU]|[rR])"/,end:/"/,relevance:10},{begin:/([bB]|[bB][rR]|[rR][bB])'/,end:/'/},{begin:/([bB]|[bB][rR]|[rR][bB])"/,end:/"/},{begin:/[fFtT]'/,end:/'/,contains:[h,m,p,c]},{begin:/[fFtT]"/,end:/"/,contains:[h,m,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])'/,end:/'/,contains:[m,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])"/,end:/"/,contains:[m,p,c]},e.APOS_STRING_MODE,e.QUOTE_STRING_MODE]},_=`[0-9](_?[0-9])*`,v=`(\\b(${_}))?\\.(${_})|\\b(${_})\\.`,y=`\\b|${a.join(`|`)}`,b={className:`number`,relevance:0,variants:[{begin:`(\\b(${_})|(${v}))[eE][+-]?(${_})[jJ]?(?=${y})`},{begin:`(${v})[jJ]?`},{begin:`\\b([1-9](_?[0-9])*|0+(_?0)*)[lLjJ]?(?=${y})`},{begin:`\\b0[bB](_?[01])+[lL]?(?=${y})`},{begin:`\\b0[oO](_?[0-7])+[lL]?(?=${y})`},{begin:`\\b0[xX](_?[0-9a-fA-F])+[lL]?(?=${y})`},{begin:`\\b(${_})[jJ](?=${y})`}]},x={className:`comment`,begin:t.lookahead(/# type:/),end:/$/,keywords:o,contains:[{begin:/# type:/},{begin:/#/,end:/\b\B/,endsWithParent:!0}]},S={className:`params`,variants:[{className:``,begin:/\(\s*\)/,skip:!0},{begin:/\(/,end:/\)/,excludeBegin:!0,excludeEnd:!0,keywords:o,contains:[`self`,s,b,g,e.HASH_COMMENT_MODE]}]};return l.contains=[c,b],d.contains=[`self`,f,u,g,b,s],f.contains=[`self`,d,u,g,b,s],u.contains=[`self`,d,f,g,b,s],c.contains=[l,d,f,u,g,b,s],{name:`Python`,aliases:[`py`,`gyp`,`ipython`],unicodeRegex:!0,keywords:o,illegal:/(<\/|\?)|=>/,contains:[s,b,{scope:`variable.language`,match:/\bself\b/},{beginKeywords:`if`,relevance:0},{match:/\bor\b/,scope:`keyword`},{begin:t.either(/\bimport\b/,t.concat(/\bfrom\b/,t.lookahead(i))),end:/$/,keywords:`from import as`,contains:[e.HASH_COMMENT_MODE]},{match:[/\./,n,/(?=\s*\()/],scope:{2:`title.function.invoke`}},{match:[/\./,n,/(?!\s*[\(\[])/],scope:{2:`property`}},g,x,e.HASH_COMMENT_MODE,{match:[/\bdef/,/\s+/,n],scope:{1:`keyword`,3:`title.function`},contains:[S]},{variants:[{match:[/\bclass/,/\s+/,n,/\s*/,/\(\s*/,n,/\s*\)/]},{match:[/\bclass/,/\s+/,n]}],scope:{1:`keyword`,3:`title.class`,6:`title.class.inherited`}},{className:`meta`,begin:/^[\t ]*@/,end:/(?=#)|$/,contains:[b,S,g]}]}});var Ev=(e,t)=>rh.renderToString(e,{displayMode:t,throwOnError:!0,strict:!1}),ey=e=>Cr.highlight(e,{language:`python`}).value,ty=new Cv({extensions:[{name:`mathBlock`,level:`block`,start:e=>e.indexOf(`$$`),tokenizer(e){let t=/^\$\$([\s\S]+?)\$\$(?:\n|$)/.exec(e);return t?{type:`mathBlock`,raw:t[0],text:t[1].trim()}:void 0},renderer:e=>`<div class="math">${Ev(e.text,!0)}</div>`},{name:`mathInline`,level:`inline`,start:e=>e.indexOf(`$`),tokenizer(e){let t=/^\$(?!\s|\$)((?:\\.|[^$\\\n])+?)\$(?!\d)/.exec(e);return t?{type:`mathInline`,raw:t[0],text:t[1]}:void 0},renderer:e=>Ev(e.text,!1)}],renderer:{code:({text:e,lang:t})=>t===`python`&&`<pre><code class="hljs">${ey(e)}</code></pre>`}}),ny=g.memo(function({text:e,inline:t}){let n=g.useMemo(()=>t?(e=>ty.parseInline(e,{async:!1}))(e):(e=>ty.parse(e,{async:!1}))(e),[e,t]);return t?j.jsx(`span`,{dangerouslySetInnerHTML:{__html:n}}):j.jsx(`div`,{className:`prose`,dangerouslySetInnerHTML:{__html:n}})}),ry=e=>e.ids.map(t=>S(rn(t),e.seed)),iy=e=>`${Math.floor(100*e+1e-9)}%`;function ay({q:e,n:t,res:n,onChange:r,reveal:i,go:a}){let o=g.useRef(null),s=i&&w(e,n),c=(e.correct?.length??0)>1,l=Array.isArray(n)?n:[];return j.jsxs(`fieldset`,{ref:o,className:`question ${i?s?`right`:`wrong`:``}`,disabled:!r,children:[j.jsxs(`legend`,{children:[t!==void 0&&j.jsx(`span`,{className:`num`,children:t}),i&&j.jsx(`b`,{className:`mark`,children:s?E(`✓ Correct`,`✓ 정답`):E(`✗ Not correct`,`✗ 오답`)})]}),j.jsx(ny,{text:e.prompt}),e.code&&j.jsx(`pre`,{children:j.jsx(`code`,{className:`hljs`,dangerouslySetInnerHTML:{__html:ey(e.code)}})}),c&&!/select all|모두 고르/i.test(e.prompt)&&j.jsx(`p`,{className:`small`,children:E(`Select all that apply.`,`해당하는 것을 모두 고르세요.`)}),e.options?e.options.map((t,n)=>j.jsxs(`label`,{className:`option ${i&&e.correct.includes(n)?`key`:``}`,children:[j.jsx(`input`,{type:c?`checkbox`:`radio`,name:e.id,checked:l.includes(n),onChange:()=>r?.(c?l.includes(n)?l.filter(e=>e!==n):[...l,n]:[n])}),j.jsx(ny,{inline:!0,text:t}),i&&e.correct.includes(n)&&j.jsx(`span`,{className:`ans`,children:E(`correct answer`,`정답`)})]},n)):j.jsxs(`label`,{className:`number`,children:[E(`Your answer`,`답`),j.jsx(`input`,{type:`text`,autoComplete:`off`,autoCapitalize:`off`,autoCorrect:`off`,enterKeyHint:`done`,spellCheck:!1,value:typeof n==`string`?n:``,onChange:e=>r?.(e.target.value)}),e.unit,i&&!s&&j.jsxs(`span`,{className:`ans`,children:[E(`correct answer`,`정답`),`: `,C(e.answer),` `,e.unit]})]}),i&&j.jsxs(`div`,{className:`why`,children:[j.jsx(ny,{text:e.why}),a&&j.jsxs(`button`,{type:`button`,className:`link`,onClick:()=>a({page:`lesson`,id:e.lesson}),children:[E(`Review lesson`,`레슨 복습`),`: `,an.get(e.lesson).lesson.title]})]}),j.jsx(Sr,{root:o,label:`Listen to this question`})]})}function oy({end:e,onEnd:t}){let[n,r]=g.useState(Date.now()),i=g.useRef(t);i.current=t,g.useEffect(()=>{let e=setInterval(()=>r(Date.now()),500);return()=>clearInterval(e)},[]);let a=Math.max(0,e-n);g.useEffect(()=>{a===0&&i.current()},[a]);let o=Math.ceil(a/1e3);return j.jsxs(`span`,{className:o<300?`timer low`:`timer`,role:`timer`,children:[E(``,`남은 시간 `),Math.floor(o/60),`:`,String(o%60).padStart(2,`0`),E(` left`,``)]})}function sy({id:e,progress:t,review:n,go:r,start:i,respond:a,finish:o,abandon:s}){let c=un.get(e),l=t.active?.spec===e?t.active:null,u=g.useMemo(()=>l?ry(l):[],[l?.seed,l?.ids,ne()]),d=g.useMemo(()=>n?ry(n.attempt):[],[n,ne()]),[f,p]=g.useState(!1),m=g.useRef(0);if(l){let e=u.filter(e=>{let t=l.responses[e.id];return Array.isArray(t)?t.length>0:!!t?.trim()}).length,t=()=>{if(m.current===l.startedAt)return;m.current=l.startedAt,p(!1);let e=function(e,t,n,r){let i=n.filter(e=>w(e,t.responses[e.id])).length,a=i/n.length;return{score:a,right:i,total:n.length,passed:a>=e.pass-1e-9,at:r,ids:t.ids,timedOut:e.minutes?r>=t.startedAt+e.minutes*6e4:void 0}}(c,l,u,Date.now());o(e,{attempt:l,result:e})};return j.jsxs(`article`,{children:[j.jsxs(`header`,{className:`sticky`,children:[j.jsx(`h1`,{children:c.title}),j.jsx(`span`,{children:E(`${e} of ${u.length} answered`,`${u.length}문제 중 ${e}문제 답함`)}),c.minutes&&j.jsx(oy,{end:l.startedAt+c.minutes*6e4,onEnd:t})]}),u.map((e,t)=>j.jsx(ay,{q:e,n:t+1,res:l.responses[e.id],onChange:t=>a(e.id,t)},e.id)),j.jsx(`div`,{className:`actions`,children:f&&e<u.length?j.jsxs(j.Fragment,{children:[j.jsx(`p`,{role:`alert`,children:E(`${u.length-e} question${u.length-e>1?`s are`:` is`} unanswered and will count as wrong.`,`답하지 않은 ${u.length-e}문제는 오답으로 처리됩니다.`)}),j.jsx(`button`,{className:`primary`,onClick:t,children:E(`Submit anyway`,`그대로 제출`)}),j.jsx(`button`,{onClick:()=>p(!1),children:E(`Keep working`,`계속 풀기`)})]}):j.jsx(`button`,{className:`primary`,onClick:()=>e<u.length?p(!0):t(),children:E(`Submit for grading`,`채점 받기`)})})]})}if(n){let{result:a}=n,o=Tt.find(t=>`quiz-${t.id}`===e),s=a.passed?e===`final`?{label:E(`Get your certificate`,`수료증 받기`),route:{page:`certificate`}}:e===`midterm`?{label:E(`Start module 5`,`모듈 5 시작`),route:{page:`lesson`,id:Tt[4].lessons[0].id}}:o.n===4&&!he(t,`midterm`)?{label:E(`Go to the midterm`,`중간시험으로 가기`),route:{page:`assess`,id:`midterm`}}:o.n===8?{label:E(`Go to the final exam`,`기말시험으로 가기`),route:{page:`assess`,id:`final`}}:{label:E(`Start module ${o.n+1}`,`모듈 ${o.n+1} 시작`),route:{page:`lesson`,id:Tt[o.n].lessons[0].id}}:null,l=[...new Set(d.filter(e=>!w(e,n.attempt.responses[e.id])).map(e=>e.lesson))].sort();return j.jsxs(`article`,{children:[j.jsx(`h1`,{children:c.title}),j.jsxs(`div`,{className:`verdict ${a.passed?`good`:`bad`}`,role:`status`,children:[j.jsx(`b`,{children:a.passed?E(`✓ Pass`,`✓ 통과`):E(`✗ Not passed yet`,`✗ 아직 통과하지 못했습니다`)}),j.jsxs(`span`,{children:[E(`${a.right} of ${a.total} correct (${iy(a.score)}). You need ${iy(c.pass)}.`,`${a.total}문제 중 ${a.right}문제 정답 (${iy(a.score)}). 통과 기준은 ${iy(c.pass)}입니다.`),a.timedOut?E(` Time ran out, so the exam was submitted as it was.`,` 시간이 끝나 그 상태로 제출되었습니다.`):``]})]}),!a.passed&&l.length>0&&j.jsxs(`div`,{children:[j.jsx(`h2`,{children:E(`Review before you retry`,`다시 도전하기 전에 복습할 레슨`)}),j.jsx(`ul`,{children:l.map(e=>j.jsx(`li`,{children:j.jsx(`button`,{className:`link`,onClick:()=>r({page:`lesson`,id:e}),children:an.get(e).lesson.title})},e))})]}),j.jsxs(`div`,{className:`actions`,children:[s&&j.jsx(`button`,{className:`primary`,onClick:()=>r(s.route),children:s.label}),j.jsx(`button`,{className:s?``:`primary`,onClick:i,children:E(`Try again with new questions`,`새 문제로 다시 도전`)})]}),j.jsx(`h2`,{children:E(`Your answers`,`내 답안`)}),d.map((e,t)=>j.jsx(ay,{q:e,n:t+1,res:n.attempt.responses[e.id],reveal:!0,go:r},e.id))]})}let h=Math.ceil(c.pass*pn(c)-1e-9),_=t.active,v=t.results[e]??[],y=ge(t,e);return j.jsxs(`article`,{children:[j.jsx(`h1`,{children:c.title}),j.jsxs(`ul`,{className:`facts`,children:[j.jsxs(`li`,{children:[E(``,`총 `),j.jsx(`b`,{children:pn(c)}),E(` questions: concepts, numeric and shape problems, and PyTorch multiple choice`,`문제: 개념, 숫자와 shape 계산, PyTorch 객관식`)]}),j.jsxs(`li`,{children:[j.jsx(`b`,{children:iy(c.pass)}),E(` to pass (${h} correct)`,` 이상이면 통과 (${h}문제 정답)`)]}),j.jsx(`li`,{children:c.minutes?j.jsxs(j.Fragment,{children:[j.jsx(`b`,{children:E(`${c.minutes} minutes.`,`제한 시간 ${c.minutes}분.`)}),` `,E(`The clock keeps running if you leave or close the app.`,`다른 화면으로 가거나 앱을 닫아도 시간은 계속 흐릅니다.`)]}):j.jsxs(j.Fragment,{children:[j.jsx(`b`,{children:E(`No time limit.`,`시간 제한 없음.`)}),` `,E(`You can leave and come back.`,`나갔다가 돌아와도 됩니다.`)]})}),j.jsxs(`li`,{children:[j.jsx(`b`,{children:E(`Unlimited attempts`,`횟수 제한 없음`)}),E(`, with new questions preferred each time`,`, 매번 새로운 문제를 우선 출제`)]}),j.jsx(`li`,{children:E(`“Select all” questions need exactly the right set. Paper and a calculator are welcome.`,`“모두 고르세요” 문제는 정답을 정확히 모두 골라야 합니다. 종이와 계산기를 써도 됩니다.`)})]}),y!==null&&j.jsxs(`p`,{children:[E(`Best score so far`,`지금까지 최고 점수`),`: `,j.jsx(`b`,{children:iy(y)}),E(` in ${v.length} attempt${v.length>1?`s`:``}.`,` (${v.length}회 응시).`),` `,he(t,e)?E(`You have already passed.`,`이미 통과했습니다.`):``]}),fn(t,e)?_?j.jsxs(`div`,{className:`banner`,children:[j.jsxs(`p`,{children:[E(`You have an unfinished attempt`,`끝내지 않은 시험이 있습니다`),`: `,un.get(_.spec)?.title,`.`]}),j.jsx(`button`,{className:`primary`,onClick:()=>r({page:`assess`,id:_.spec}),children:E(`Continue it`,`이어서 하기`)}),` `,j.jsx(`button`,{onClick:s,children:E(`Discard it`,`버리기`)})]}):j.jsx(`button`,{className:`primary`,onClick:i,children:E(`Start`,`시작`)}):j.jsx(`p`,{children:E(`This is still locked.`,`아직 잠겨 있습니다.`)})]})}function cy({moduleId:e}){let t=Tt.find(t=>t.id===e),n=Et[e].filter(e=>e.kind===`numeric`),[r,i]=g.useState(0),[a,o]=g.useState(()=>Date.now()>>>0),[s,c]=g.useState(void 0),[l,u]=g.useState(!1),[d,f]=g.useState({right:0,total:0}),p=g.useMemo(()=>S(rn(n[r%n.length].id),a),[r,a,n.length,e,ne()]),m=()=>{u(!0),f(e=>({right:e.right+Number(w(p,s)),total:e.total+1}))};return j.jsxs(`article`,{children:[j.jsxs(`h1`,{children:[E(`Practice`,`연습`),`: `,t.title]}),j.jsxs(`p`,{children:[E(`Problems with new numbers every time. Nothing here affects your grade.`,`매번 새로운 숫자로 문제가 나옵니다. 성적에는 반영되지 않습니다.`),` `,d.total>0&&j.jsx(`b`,{children:E(`${d.right} of ${d.total} correct so far.`,`지금까지 ${d.total}문제 중 ${d.right}문제 정답.`)})]}),j.jsxs(`form`,{onSubmit:e=>{e.preventDefault(),l?(i(r+1),o(a+1),c(void 0),u(!1)):typeof s==`string`&&s.trim()&&m()},children:[j.jsx(ay,{q:p,res:s,onChange:l?void 0:c,reveal:l},`${r}-${a}`),j.jsx(`div`,{className:`actions`,children:j.jsx(`button`,{className:`primary`,disabled:!l&&!(typeof s==`string`&&s.trim()),children:l?E(`Next problem`,`다음 문제`):E(`Check`,`확인`)})})]})]})}var Q=({label:e,value:t,min:n,max:r,step:i=1,onChange:a,show:o})=>j.jsxs(`label`,{className:`slider`,children:[j.jsx(`span`,{children:e}),j.jsx(`input`,{type:`range`,min:n,max:r,step:i,value:t,"aria-valuetext":o,onChange:e=>a(Number(e.target.value))}),j.jsx(`output`,{children:o??t})]});function $({label:e,value:t,options:n,onChange:r}){return j.jsxs(`div`,{className:`seg`,role:`group`,"aria-label":e,children:[j.jsx(`span`,{className:`seg-label`,children:e}),n.map(([e,n])=>j.jsx(`button`,{type:`button`,"aria-pressed":e===t,onClick:()=>r(e),children:n},String(e)))]})}var ly=({label:e,checked:t,onChange:n,disabled:r})=>j.jsxs(`label`,{className:`check`,children:[j.jsx(`input`,{type:`checkbox`,checked:t,disabled:r,onChange:e=>n(e.target.checked)}),e]}),uy=({title:e,controls:t,children:n,note:r})=>j.jsxs(`section`,{className:`lab`,"aria-label":E(`Interactive lab: ${e}`,`실습: ${e}`),children:[j.jsxs(`header`,{children:[j.jsx(`span`,{className:`lab-tag`,children:E(`Lab`,`실습`)}),j.jsx(`h3`,{children:e})]}),j.jsx(`div`,{className:`lab-controls`,children:t}),j.jsx(`div`,{className:`lab-body`,children:n}),r&&j.jsx(`p`,{className:`lab-note`,"aria-live":`polite`,children:r})]}),dy=({label:e,value:t})=>j.jsxs(`div`,{className:`stat`,children:[j.jsx(`b`,{children:t}),j.jsx(`span`,{children:e})]}),fy=({rows:e,max:t=1,fmt:n=e=>e.toFixed(2)})=>j.jsx(`div`,{className:`bars`,children:e.map((e,r)=>j.jsxs(`div`,{className:e.muted?`bar muted`:`bar`,children:[j.jsx(`span`,{children:e.label}),j.jsx(`div`,{children:j.jsx(`i`,{style:{width:`${Math.min(100,100*e.value/t)}%`}})}),j.jsx(`output`,{children:n(e.value)})]},r))}),py=(e,t=1)=>{let n=Math.min(1,Math.abs(e)/t)*85;return`color-mix(in srgb, var(${e<0?`--s1`:`--s2`}) ${n.toFixed(0)}%, var(--neutral))`};function my(e){let t=[`B`,`KiB`,`MiB`,`GiB`,`TiB`],n=0;for(;e>=1024&&n<t.length-1;)e/=1024,n++;return`${e>=100?e.toFixed(0):+e.toFixed(e>=10?1:2)} ${t[n]}`}var hy=({x:e,y:t,color:n,label:r,r:i=78})=>{let[a,o]=[100+e*i,100-t*i],s=Math.atan2(o-100,a-100),c=Math.min(9,i*.7),l=[2.6,-2.6].map(e=>`${a+c*Math.cos(s+e)},${o+c*Math.sin(s+e)}`),u=Math.max(i,24)+11;return j.jsxs(`g`,{children:[j.jsx(`line`,{x1:100,y1:100,x2:a,y2:o,stroke:n,strokeWidth:2.5}),j.jsx(`polygon`,{points:`${a},${o} ${l.join(` `)}`,fill:n}),j.jsx(`text`,{x:100+u*Math.cos(s),y:100+u*Math.sin(s)+4,textAnchor:Math.cos(s)<-.3?`end`:Math.cos(s)>.3?`start`:`middle`,children:r})]})},gy=[{t:`cat`,deg:20,v:10},{t:`sat`,deg:110,v:4},{t:`mat`,deg:50,v:8},{t:`the`,deg:230,v:0}],_y=12,vy=(e,t=1)=>[t*Math.cos(e*Math.PI/180),t*Math.sin(e*Math.PI/180)];function yy(){let[e,t]=g.useState(80),[n,r]=g.useState(3),[i,a]=g.useState(gy.map(()=>!0)),{weights:o,out:s}=be(vy(e,n),gy.map(e=>vy(e.deg)),gy.map(e=>[e.v]),i);return j.jsxs(uy,{title:E(`Turn the query`,`Query 돌려 보기`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:E(`Query direction`,`Query 방향`),value:e,min:0,max:359,onChange:t,show:`${e}°`}),j.jsx(Q,{label:E(`Query length`,`Query 길이`),value:n,min:.5,max:_y,step:.5,onChange:r}),gy.map((e,t)=>j.jsx(ly,{label:e.t,checked:i[t],onChange:e=>{let n=i.map((n,r)=>r===t?e:n);n.some(Boolean)&&a(n)}},e.t))]}),note:E(`Output = weighted average of the values = ${s[0].toFixed(2)}. At least one token stays visible. The query arrow has its own scale: it reaches the circle at length ${_y}. Every key has length 1.`,`출력 = value의 가중 평균 = ${s[0].toFixed(2)}. Token은 적어도 하나는 켜져 있어야 합니다. Query 화살표는 눈금이 따로 있어서 길이 ${_y}에서 원에 닿습니다. Key의 길이는 모두 1입니다.`),children:[j.jsxs(`svg`,{viewBox:`-20 -5 240 210`,role:`img`,"aria-label":E(`Query and key vectors`,`Query와 key 벡터`),children:[j.jsx(`circle`,{cx:100,cy:100,r:78,className:`guide`}),j.jsx(`line`,{x1:100,y1:100,x2:100+78*vy(e)[0],y2:100-78*vy(e)[1],className:`aim`}),gy.map((e,t)=>i[t]&&j.jsx(hy,{x:vy(e.deg)[0],y:vy(e.deg)[1],color:`var(--s1)`,label:e.t},e.t)),j.jsx(hy,{x:vy(e)[0],y:vy(e)[1],color:`var(--s2)`,label:`query`,r:78*n/_y})]}),j.jsxs(`div`,{children:[j.jsx(`h4`,{children:`Attention weights`}),j.jsx(fy,{rows:gy.map((e,t)=>({label:`${e.t} (v = ${e.v})`,value:o[t],muted:!i[t]}))})]})]})}var by=[1.3,-.4,.7,-1.1,.2,1,-.8,-.1];function xy(){let[e,t]=g.useState(2),[n,r]=g.useState(!1),i=2**e,a=ve(by.map(e=>e*(n?1:Math.sqrt(i))));return j.jsxs(uy,{title:E(`What width does to softmax`,`Width가 softmax에 미치는 영향`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:`Dimension d_k`,value:e,min:2,max:9,onChange:t,show:String(i)}),j.jsx(ly,{label:E(`Divide scores by √d_k`,`Score를 √d_k로 나누기`),checked:n,onChange:r})]}),note:E(`Eight fixed example scores, enlarged by √d_k as random dot products would be. The largest gradient possible is 0.25.`,`고정된 예시 score 8개를 무작위 dot product처럼 √d_k배로 키웠습니다. 가능한 가장 큰 gradient는 0.25입니다.`),children:[j.jsx(fy,{rows:a.map((e,t)=>({label:`token ${t+1}`,value:e}))}),j.jsxs(`div`,{className:`stats`,children:[j.jsx(dy,{label:E(`typical score size`,`일반적인 score 크기`),value:(n?1:Math.sqrt(i)).toFixed(1)}),j.jsx(dy,{label:E(`largest weight`,`가장 큰 weight`),value:Math.max(...a).toFixed(3)}),j.jsx(dy,{label:E(`entropy (max 3 bits)`,`entropy (최대 3 bits)`),value:`${ye(a).toFixed(2)} bits`}),j.jsx(dy,{label:E(`largest gradient a(1 − a)`,`가장 큰 gradient a(1 − a)`),value:Math.max(...a.map(e=>e*(1-e))).toFixed(4)})]})]})}function Sy(){let[e,t]=g.useState(2),[n,r]=g.useState(16),[i,a]=g.useState(512),[o,s]=g.useState(8),c=i/o,l=[[`x`,[e,n,i]],[E(`q, k, v after splitting heads`,`head로 나눈 뒤의 q, k, v`),[e,o,n,c]],[`scores = q kᵀ / √d_head`,[e,o,n,n]],[E(`weights (softmax over the last axis)`,`weights (마지막 축에 softmax)`),[e,o,n,n]],[`weights · v`,[e,o,n,c]],[E(`heads joined, after W_O`,`head를 합치고 W_O를 곱한 뒤`),[e,n,i]]];return j.jsx(uy,{title:E(`Shape tracker`,`Shape 추적기`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:`Batch B`,value:e,min:1,max:16,onChange:t}),j.jsx(Q,{label:`Tokens T`,value:n,min:2,max:2048,onChange:r}),j.jsx($,{label:`Width d`,value:i,options:[[256,`256`],[512,`512`],[1024,`1024`]],onChange:a}),j.jsx($,{label:`Heads h`,value:o,options:[[1,`1`],[4,`4`],[8,`8`],[16,`16`]],onChange:s})]}),note:E(`Head size d / h = ${c}. Changing T changes the scores, but never the ${(4*i*i).toLocaleString(`en-US`)} parameters. With h = 1 you get the single-head version from this lesson.`,`Head 크기 d / h = ${c}. T를 바꾸면 score는 달라지지만 parameter ${(4*i*i).toLocaleString(`en-US`)}개는 그대로입니다. h = 1이면 이 레슨의 single-head 버전이 됩니다.`),children:j.jsxs(`table`,{children:[j.jsx(`thead`,{children:j.jsxs(`tr`,{children:[j.jsx(`th`,{children:E(`Tensor`,`Tensor`)}),j.jsx(`th`,{children:E(`Shape`,`Shape`)}),j.jsx(`th`,{children:E(`Numbers`,`숫자 개수`)})]})}),j.jsx(`tbody`,{children:l.map(([e,t])=>j.jsxs(`tr`,{children:[j.jsx(`td`,{children:e}),j.jsx(`td`,{children:j.jsxs(`code`,{children:[`(`,t.join(`, `),`)`]})}),j.jsx(`td`,{children:t.reduce((e,t)=>e*t,1).toLocaleString(`en-US`)})]},e))})]})})}var Cy=[`the`,`bank`,`of`,`the`,`river`],wy=[`la`,`rive`,`du`,`fleuve`];function Ty(){let[e,t]=g.useState(`causal`),[n,r]=g.useState(2),i=e===`cross`?wy:Cy,a=Math.min(n,i.length-1),o=(t,n)=>e!==`causal`||n<=t,s=Cy.filter((e,t)=>o(a,t));return j.jsx(uy,{title:E(`Who can see whom`,`누가 누구를 볼 수 있을까`),controls:j.jsx($,{label:E(`Attention type`,`Attention 종류`),value:e,options:[[`causal`,`Causal`],[`bi`,`Bidirectional`],[`cross`,`Cross`]],onChange:t}),note:E(`Output ${a+1} (“${i[a]}”) can read ${s.length} of ${Cy.length} ${e===`cross`?`source `:``}tokens: ${s.join(`, `)}.`,`출력 ${a+1}(“${i[a]}”)은 ${e===`cross`?`source `:``}token ${Cy.length}개 중 ${s.length}개를 읽을 수 있습니다: ${s.join(`, `)}.`),children:j.jsxs(`table`,{className:`grid`,children:[j.jsx(`thead`,{children:j.jsxs(`tr`,{children:[j.jsx(`th`,{children:e===`cross`?E(`target ↓  source →`,`target ↓  source →`):E(`reads from →`,`읽는 대상 →`)}),Cy.map((e,t)=>j.jsx(`th`,{children:e},t))]})}),j.jsx(`tbody`,{children:i.map((e,t)=>j.jsxs(`tr`,{className:t===a?`sel`:``,children:[j.jsx(`th`,{children:j.jsxs(`button`,{type:`button`,"aria-pressed":t===a,onClick:()=>r(t),children:[t+1,`. `,e]})}),Cy.map((e,n)=>j.jsx(`td`,{className:o(t,n)?`yes`:`no`,children:o(t,n)?`●`:`−∞`},n))]},t))})]})})}function Ey(){let[e,t]=g.useState(1),[n,r]=g.useState(!0),[i,a]=g.useState(32),o=`The cat sat on the mat and then it fell fast asleep`.split(` `),s=n?e:e*(e+1)/2;return j.jsxs(uy,{title:E(`Generate with and without a cache`,`Cache를 쓸 때와 안 쓸 때의 생성`),controls:j.jsxs(j.Fragment,{children:[j.jsx(ly,{label:E(`Use a KV cache`,`KV cache 사용`),checked:n,onChange:r}),j.jsx(`button`,{type:`button`,disabled:e>=o.length,onClick:()=>t(e+1),children:E(`Generate next token`,`다음 token 생성`)}),j.jsx(`button`,{type:`button`,onClick:()=>t(1),children:E(`Reset`,`초기화`)}),j.jsx($,{label:`KV heads`,value:i,options:[[32,`32 (MHA)`],[8,`8 (GQA)`],[1,`1 (MQA)`]],onChange:a})]}),note:E(`Memory is for a model with 32 layers, 32 query heads of size 128 and 16-bit values.`,`메모리는 layer 32개, 크기 128인 query head 32개, 16-bit 값을 쓰는 모델 기준입니다.`),children:[j.jsx(`div`,{className:`tokens`,children:o.slice(0,e).map((t,r)=>{let i=!n||r===e-1;return j.jsxs(`span`,{className:i?`fresh`:`cached`,children:[t,j.jsx(`small`,{children:i?E(`computed`,`계산`):E(`cached`,`cache됨`)})]},r)})}),j.jsxs(`div`,{className:`stats`,children:[j.jsx(dy,{label:E(`tokens computed in this step`,`이번 step에서 계산한 token`),value:String(n?1:e)}),j.jsx(dy,{label:E(`tokens computed so far`,`지금까지 계산한 token`),value:String(s)}),j.jsx(dy,{label:E(`cache per token`,`token당 cache`),value:n?my(rt(32,i,128,1)):E(`none`,`없음`)}),j.jsx(dy,{label:E(`cache at 8,192 tokens`,`token 8,192개일 때 cache`),value:n?my(rt(32,i,128,8192)):E(`none`,`없음`)})]})]})}var e2=9;function t2(){let[e,t]=g.useState(`one`),[n,r]=g.useState(0),i=e===`one`?1+n:2**n,a=e=>Math.min(8,e+i),o=e=>30+e*65,s=a(0)===8;return j.jsx(uy,{title:E(`Follow the chain`,`연결 따라가기`),controls:j.jsxs(j.Fragment,{children:[j.jsx($,{label:E(`Each loop`,`각 loop`),value:e,options:[[`one`,E(`Adds one hop`,`한 hop씩 추가`)],[`double`,E(`Doubles the reach`,`도달 범위 두 배`)]],onChange:e=>{t(e),r(0)}}),j.jsx(`button`,{type:`button`,className:`primary`,disabled:s,onClick:()=>r(n+1),children:E(`Run one loop`,`Loop 한 번 실행`)}),j.jsx(`button`,{type:`button`,onClick:()=>r(0),children:E(`Reset`,`초기화`)})]}),note:s?E(`A knows its final destination after ${n} loops.`,`A는 loop ${n}번 만에 최종 목적지를 알아냈습니다.`):E(`Every letter points to its right neighbour. A currently knows where it is after ${i} hop${i>1?`s`:``}.`,`모든 글자는 오른쪽 이웃을 가리킵니다. A는 현재 ${i} hop 뒤의 위치를 알고 있습니다.`),children:j.jsxs(`div`,{className:`wide`,children:[j.jsxs(`svg`,{viewBox:`0 0 590 150`,role:`img`,"aria-label":E(`Chain of nodes with the current reach of each`,`노드 사슬과 각 노드의 현재 도달 범위`),children:[Array.from({length:e2},(e,t)=>t<8&&t!==a(t)&&j.jsx(`path`,{d:`M${o(t)},95 Q${(o(t)+o(a(t)))/2},${95-14*(a(t)-t)-12} ${o(a(t))},95`,className:t===0?`arc main`:`arc`},t)),Array.from({length:e2},(e,t)=>j.jsxs(`g`,{children:[j.jsx(`circle`,{cx:o(t),cy:110,r:16,className:t===0||t===a(0)?`node on`:`node`}),j.jsx(`text`,{x:o(t),y:115,textAnchor:`middle`,children:`ABCDEFGHI`[t]}),j.jsxs(`text`,{x:o(t),y:143,textAnchor:`middle`,className:`small`,children:[`→ `,`ABCDEFGHI`[a(t)]]})]},t))]}),j.jsxs(`div`,{className:`stats`,children:[j.jsx(dy,{label:E(`loops run`,`실행한 loop`),value:String(n)}),j.jsx(dy,{label:E(`hops covered`,`지나온 hop`),value:String(Math.min(i,8))}),j.jsx(dy,{label:E(`hops needed`,`필요한 hop`),value:`8`})]})]})})}function n2(){let[e,t]=g.useState(.7),[n,r]=g.useState(2),[i,a]=g.useState(!0),o=t=>{let r=[t];for(let a=0;a<24;a++)r.push(t=e*t+(i?n:0));return r},[s,c]=[o(8),o(-6)],l=i?n/(1-e):0,u=e<.9999,d=u&&[12,24,36,72].find(e=>e>=Math.abs(l)-1e-6)||12,f=Math.max(Math.abs(s[24]-l),Math.abs(c[24]-l))>.1?E(` Getting there takes more than 24 loops.`,` 도달하려면 loop가 24번 넘게 필요합니다.`):``,p=e=>90-Math.max(-d*3,Math.min(d*3,e))*80/d,m=e=>e.map((e,t)=>`${t*24},${p(e)}`).join(` `);return j.jsx(uy,{title:E(`Loop a simple function: h ← g·h + e`,`간단한 함수 반복하기: h ← g·h + e`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:`Gain g`,value:e,min:0,max:1.2,step:.05,onChange:t}),j.jsx(Q,{label:E(`Input e`,`입력 e`),value:n,min:-3,max:3,step:.5,onChange:r}),j.jsx(ly,{label:E(`Re-inject the input at every loop`,`매 loop마다 입력 다시 넣기`),checked:i,onChange:a})]}),note:u?i?E(`Both starts meet at e / (1 − g) = ${l.toFixed(2)}, which depends on the input.${f}`,`두 시작점 모두 e / (1 − g) = ${l.toFixed(2)}에서 만나며, 이 값은 입력에 따라 달라집니다.${f}`):E(`Both starts meet at 0. The input has no influence on the result.${f}`,`두 시작점 모두 0에서 만납니다. 입력은 결과에 영향을 주지 않습니다.${f}`):e>1.0001?E(`Gain above 1: the state runs away, whatever the input.`,`Gain이 1보다 큼: 입력과 상관없이 state가 발산합니다.`):E(`Gain exactly 1: the starting point is never forgotten.`,`Gain이 정확히 1: 시작점을 영원히 잊지 않습니다.`),children:j.jsxs(`div`,{className:`wide`,children:[j.jsxs(`svg`,{viewBox:`-36 0 660 196`,role:`img`,"aria-label":E(`State value over loops from two starting points`,`두 시작점에서 loop에 따른 state 값`),children:[j.jsx(`defs`,{children:j.jsx(`clipPath`,{id:`fp`,children:j.jsx(`rect`,{x:0,y:4,width:582,height:172})})}),j.jsx(`line`,{x1:0,x2:576,y1:90,y2:90,className:`axis`}),j.jsx(`text`,{x:-6,y:14,textAnchor:`end`,children:d}),j.jsx(`text`,{x:-6,y:94,textAnchor:`end`,children:`0`}),j.jsxs(`text`,{x:-6,y:174,textAnchor:`end`,children:[`−`,d]}),j.jsxs(`g`,{clipPath:`url(#fp)`,children:[u&&j.jsx(`line`,{x1:0,x2:576,y1:p(l),y2:p(l),className:`target`}),j.jsx(`polyline`,{points:m(s),className:`line s1`}),j.jsx(`polyline`,{points:m(c),className:`line s2`})]}),j.jsx(`text`,{x:0,y:193,children:`loop 0`}),j.jsx(`text`,{x:576,y:193,textAnchor:`end`,children:`loop 24`})]}),j.jsxs(`p`,{className:`legend`,children:[j.jsx(`i`,{style:{background:`var(--s1)`}}),E(`starts at 8, ends at ${s[24].toFixed(2)}`,`8에서 시작, ${s[24].toFixed(2)}에서 끝`),` `,j.jsx(`i`,{style:{background:`var(--s2)`}}),E(`starts at −6, ends at ${c[24].toFixed(2)}`,`−6에서 시작, ${c[24].toFixed(2)}에서 끝`)]})]})})}var r2={orth:{A:[1,0,0],B:[0,1,0],C:[0,0,1]},over:{A:[1,0,0],B:[.6,.8,0],C:[.6,0,.8]}},i2=[`A`,`B`,`C`],a2={basic:`Additive memory: S ← S + v kᵀ`,gated:`Memory with decay: S ← α S + v kᵀ`,delta:`Delta rule: S ← S(I − β k kᵀ) + β v kᵀ`,full:`Gated DeltaNet: S ← α S(I − β k kᵀ) + β v kᵀ`},o2=e=>String(+e.toFixed(2)).replace(`-`,`−`);function s2({mode:e}){let[t,n]=g.useState(`orth`),[r,i]=g.useState(`A`),[a,o]=g.useState(3),[s,c]=g.useState(e===`gated`?.8:1),[l,u]=g.useState(1),[d,f]=g.useState(!0),[p,m]=g.useState(we(1,3)),[h,_]=g.useState({}),[v,y]=g.useState([]),b=e===`gated`||e===`full`,x=e===`delta`||e===`full`,S=()=>{m(we(1,3)),_({}),y([])};return j.jsxs(uy,{title:a2[e],controls:j.jsxs(j.Fragment,{children:[j.jsx($,{label:`Keys`,value:t,options:[[`orth`,`Orthogonal`],[`over`,`Overlapping`]],onChange:e=>{n(e),S()}}),j.jsx($,{label:E(`Write under key`,`Write에 쓸 key`),value:r,options:i2.map(e=>[e,e]),onChange:i}),j.jsx(Q,{label:`Value v`,value:a,min:0,max:10,onChange:o}),b&&j.jsx(Q,{label:E(`Gate α (keep)`,`Gate α (유지)`),value:s,min:0,max:1,step:.05,onChange:c}),x&&j.jsx(Q,{label:E(`Write strength β`,`Write 강도 β`),value:l,min:0,max:1,step:.05,onChange:u}),e===`full`&&j.jsx(ly,{label:E(`Erase term (off = Mamba2-like)`,`Erase 항 (끄면 Mamba2와 비슷)`),checked:d,onChange:f}),j.jsxs(`button`,{type:`button`,className:`primary`,onClick:()=>{m(Se(p,r2[t][r],[a],{alpha:b?s:1,beta:x?l:1,erase:x&&d})),_({...h,[r]:a}),y([...v,`${r}=${a}${b?` α${s}`:``}${x?` β${l}`:``}`].slice(-8))},children:[`Write `,r,` = `,a]}),j.jsx(`button`,{type:`button`,onClick:S,children:E(`Reset`,`초기화`)})]}),note:v.length?E(`Writes, oldest first: ${v.join(` · `)}. New settings apply at the next write.`,`Write 기록(오래된 순): ${v.join(` · `)}. 바꾼 설정은 다음 write부터 적용됩니다.`):E(`Memory is empty. Choose a key and a value, then write.`,`Memory가 비어 있습니다. Key와 value를 고른 뒤 write하세요.`),children:[j.jsxs(`div`,{children:[j.jsx(`h4`,{children:E(`State S (one output, three key dimensions)`,`State S (출력 1개, key 차원 3개)`)}),j.jsx(`div`,{className:`cells`,children:p[0].map((e,t)=>j.jsx(`span`,{children:o2(e)},t))}),j.jsx(`p`,{className:`small`,children:i2.map(e=>`${e} = (${r2[t][e].join(`, `)})`).join(`   `)})]}),j.jsxs(`table`,{children:[j.jsx(`thead`,{children:j.jsxs(`tr`,{children:[j.jsx(`th`,{children:E(`Read with key`,`Read에 쓴 key`)}),j.jsx(`th`,{children:E(`Last written`,`마지막 write`)}),j.jsx(`th`,{children:E(`Memory returns`,`memory 출력`)}),j.jsx(`th`,{children:E(`Error`,`오차`)})]})}),j.jsx(`tbody`,{children:i2.map(e=>{let n=Ce(p,r2[t][e])[0],r=h[e],i=r===void 0?null:n-r;return j.jsxs(`tr`,{children:[j.jsx(`td`,{children:e}),j.jsx(`td`,{children:r??E(`nothing`,`없음`)}),j.jsx(`td`,{children:o2(n)}),j.jsx(`td`,{children:i===null?``:Math.abs(i)<.005?E(`✓ exact`,`✓ 정확`):(i>0?`+`:``)+o2(i)})]},e)})})]})]})}var c2=(()=>{let e=y(7);return Array.from({length:80},()=>Math.sqrt(-2*Math.log(e.next()+1e-9))*Math.cos(2*Math.PI*e.next())*.4)})();function l2(){let[e,t]=g.useState(4),[n,r]=g.useState(!0),[i,a]=g.useState(`bell`),[o,s]=g.useState(!1),[c,l]=g.useState(!1),u=g.useMemo(()=>c2.map(e=>i===`one`?Math.abs(e):e),[i]),d=o?[...u,5]:u,f=Te(c?u:d,e,n),p=d.map(e=>tt(e,f)),m=e=>300+e*(o?55:170),h=(f.qmin-f.zero)*f.scale,_=f.qmax-f.qmin+1,v=new Set(d.map(e=>Ee(e,f))).size;return j.jsx(uy,{title:E(`Snap to the grid`,`Grid에 맞추기`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:`Bits`,value:e,min:2,max:8,onChange:t}),j.jsx($,{label:`Grid`,value:n?`s`:`a`,options:[[`s`,E(`Symmetric`,`Symmetric`)],[`a`,`Affine`]],onChange:e=>r(e===`s`)}),j.jsx($,{label:E(`Data`,`데이터`),value:i,options:[[`bell`,E(`Bell-shaped`,`종 모양`)],[`one`,E(`One-sided`,`한쪽 치우침`)]],onChange:a}),j.jsx(ly,{label:E(`Add an outlier at 5`,`5에 outlier 추가`),checked:o,onChange:s}),j.jsx(ly,{label:E(`Clip range to the other values`,`나머지 값에 맞춰 범위 clipping`),checked:c,onChange:l,disabled:!o})]}),note:E(`80 simulated values. Each dot in the upper row moves to the nearest grid line, shown in the lower row.`,`시뮬레이션한 값 80개입니다. 윗줄의 점은 가장 가까운 grid 선으로 옮겨지고, 그 결과가 아랫줄에 나옵니다.`),children:j.jsxs(`div`,{className:`wide`,children:[j.jsxs(`svg`,{viewBox:`0 0 600 120`,role:`img`,"aria-label":E(`Values before and after quantization`,`quantization 전후의 값`),children:[_<=64&&Array.from({length:_},(e,t)=>j.jsx(`line`,{x1:m(h+t*f.scale),x2:m(h+t*f.scale),y1:18,y2:100,className:`gridline`},t)),d.map((e,t)=>j.jsxs(`g`,{children:[j.jsx(`line`,{x1:m(e),x2:m(p[t]),y1:36,y2:82,className:`move`}),j.jsx(`circle`,{cx:m(e),cy:36,r:4,className:`dot s1`,children:j.jsx(`title`,{children:e.toFixed(3)})}),j.jsx(`circle`,{cx:m(p[t]),cy:82,r:4,className:`dot s2`,children:j.jsx(`title`,{children:p[t].toFixed(3)})})]},t)),j.jsx(`text`,{x:4,y:14,children:E(`original`,`원본`)}),j.jsxs(`text`,{x:4,y:114,children:[`quantized`,_>64?E(` (grid too fine to draw)`,` (grid가 너무 촘촘해 그리지 않음)`):``]})]}),j.jsxs(`div`,{className:`stats`,children:[j.jsx(dy,{label:`step size s`,value:f.scale.toPrecision(3)}),j.jsx(dy,{label:E(`levels in use`,`사용 중인 level`),value:`${v} / ${_}`}),j.jsx(dy,{label:E(`mean squared error, ordinary values`,`일반 값의 mean squared error`),value:nt(u,u.map(e=>tt(e,f))).toExponential(1)}),j.jsx(dy,{label:E(`error on the outlier`,`outlier의 오차`),value:o?Math.abs(5-tt(5,f)).toFixed(2):E(`none`,`없음`)})]})]})})}var u2=[[.9,-1.27,.4,-.7,1.1,.2],[.05,-.08,.02,.07,-.03,.06],[.3,.12,-.25,.28,-.1,.18],[.011,-.006,.009,-.012,.004,.01]];function d2(){let[e,t]=g.useState(`tensor`),[n,r]=g.useState(4),i=Te(u2.flat(),n,!0);return j.jsx(uy,{title:E(`One scale, or one per row?`,`Scale 하나로, 아니면 행마다 하나씩?`),controls:j.jsxs(j.Fragment,{children:[j.jsx($,{label:`Scales`,value:e,options:[[`tensor`,`Per-tensor (1)`],[`row`,`Per-row (4)`]],onChange:t}),j.jsx(Q,{label:`Bits`,value:n,min:3,max:8,onChange:r})]}),note:E(`Each cell shows the stored integer, with the original weight below it. Relative error 100% means that the whole row was rounded to zero.`,`각 칸에는 저장된 정수가, 그 아래에는 원래 weight가 나옵니다. 상대 오차 100%는 행 전체가 0으로 반올림되었다는 뜻입니다.`),children:j.jsx(`table`,{className:`grid`,children:j.jsx(`tbody`,{children:u2.map((t,r)=>{let a=e===`tensor`?i:Te(t,n,!0),o=Math.sqrt(nt(t,t.map(e=>tt(e,a)))/nt(t,t.map(()=>0)));return j.jsxs(`tr`,{children:[j.jsxs(`th`,{children:[E(`row`,`행`),` `,r+1]}),t.map((e,t)=>{let n=Ee(e,a);return j.jsxs(`td`,{className:n===0?`no`:`yes`,children:[j.jsx(`b`,{children:n===0?0:n}),j.jsx(`small`,{children:e})]},t)}),j.jsxs(`td`,{className:`err`,children:[(100*o).toFixed(0),`% `,E(`error`,`오차`)]})]},r)})})})})}var f2=1048576,p2=e=>Math.round(2**e);function m2(){let[e,t]=g.useState(12),[n,r]=g.useState(16),[i,a]=g.useState(1),[o,s]=g.useState(8),[c,l]=g.useState(16),[u,d]=g.useState(15),[f,p]=g.useState(24),m=2**30,h=[{k:E(`Weights`,`Weights`),v:e*1e9*n/8,c:`var(--s1)`},{k:`KV cache`,v:rt(40/i,o,128,p2(u),c/8),c:`var(--s2)`},{k:E(`Linear states`,`Linear state`),v:(40-40/i)*f2,c:`var(--s3)`}],_=h.reduce((e,t)=>e+t.v,0),v=Math.max(_,f*m);return j.jsx(uy,{title:E(`Memory budget`,`메모리 예산`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:`Parameters`,value:e,min:1,max:80,onChange:t,show:E(`${e} billion`,`${e*10}억`)}),j.jsx($,{label:`Weight bits`,value:n,options:[[16,`16`],[8,`8`],[4.5,E(`4 + scales`,`4 + scale`)]],onChange:r}),j.jsx($,{label:E(`Attention layers`,`Attention layer`),value:i,options:[[1,E(`all`,`전체`)],[2,E(`1 in 2`,`2개 중 1개`)],[4,E(`1 in 4`,`4개 중 1개`)]],onChange:a}),j.jsx($,{label:`KV heads`,value:o,options:[[32,`32`],[8,`8`],[2,`2`]],onChange:s}),j.jsx($,{label:`Cache bits`,value:c,options:[[16,`16`],[8,`8`],[4,`4`]],onChange:l}),j.jsx(Q,{label:`Context`,value:u,min:10,max:20,onChange:d,show:`${p2(u).toLocaleString(`en-US`)} tokens`}),j.jsx(Q,{label:E(`Available memory`,`사용 가능한 메모리`),value:f,min:8,max:128,step:8,onChange:p,show:`${f} GiB`})]}),note:_<=f*m?E(`✓ Fits, with ${my(f*m-_)} left for everything else.`,`✓ 들어갑니다. 나머지 용도로 ${my(f*m-_)}가 남습니다.`):E(`✗ Does not fit: ${my(_-f*m)} too much. The largest part is: ${[...h].sort((e,t)=>t.v-e.v)[0].k}.`,`✗ 들어가지 않습니다: ${my(_-f*m)} 초과. 가장 큰 부분: ${[...h].sort((e,t)=>t.v-e.v)[0].k}.`),children:j.jsxs(`div`,{className:`wide`,children:[j.jsxs(`div`,{className:`stack`,children:[h.map(e=>e.v>0&&j.jsx(`i`,{title:`${e.k}: ${my(e.v)}`,style:{width:`${100*e.v/v}%`,background:e.c}},e.k)),j.jsx(`em`,{style:{left:`${100*f*m/v}%`},"aria-hidden":!0})]}),j.jsxs(`div`,{className:`stats`,children:[h.map(e=>j.jsxs(`div`,{className:`stat`,children:[j.jsx(`b`,{children:my(e.v)}),j.jsxs(`span`,{children:[j.jsx(`i`,{className:`key`,style:{background:e.c}}),e.k]})]},e.k)),j.jsx(dy,{label:E(`total`,`합계`),value:my(_)})]}),j.jsx(`p`,{className:`small`,children:E(`40 layers, heads of size 128, one sequence. The vertical line marks the available memory.`,`Layer 40개, head 크기 128, sequence 1개 기준입니다. 세로선은 사용 가능한 메모리입니다.`)})]})})}function h2(){let[e,t]=g.useState(4),[n,r]=g.useState(12),i=rt(1,2,256,1),a=p2(n),o=[{k:E(`All attention`,`전부 attention`),c:`s1`,f:e=>48*i*e},{k:E(`Hybrid, 1 in ${e} attention`,`Hybrid, ${e}개 중 1개 attention`),c:`s2`,f:t=>48/e*i*t+(48-48/e)*f2},{k:E(`All linear`,`전부 linear`),c:`s3`,f:()=>48*f2}],s=e=>(e-4)*560/16,c=e=>190-(Math.log2(e)-20)*180/16;return j.jsx(uy,{title:E(`Memory against context length`,`Context 길이에 따른 메모리`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:`Context`,value:n,min:4,max:20,step:.5,onChange:r,show:`${a.toLocaleString(`en-US`)} tokens`}),j.jsx($,{label:E(`Hybrid ratio`,`Hybrid 비율`),value:e,options:[[2,E(`1 in 2`,`2개 중 1개`)],[4,E(`1 in 4`,`4개 중 1개`)],[8,E(`1 in 8`,`8개 중 1개`)]],onChange:t})]}),note:E(`Both axes are logarithmic. 48 layers, 2 KV heads of size 256 in attention layers, 32 states of 128 × 128 in linear layers, 16-bit values. These follow the Qwen3-Next configuration.`,`두 축 모두 로그 눈금입니다. Layer 48개, attention layer에는 크기 256인 KV head 2개, linear layer에는 128 × 128 state 32개, 16-bit 값을 씁니다. Qwen3-Next 설정을 따랐습니다.`),children:j.jsxs(`div`,{className:`wide`,children:[j.jsxs(`svg`,{viewBox:`-60 0 640 214`,role:`img`,"aria-label":E(`Memory by context length for three designs`,`세 가지 설계의 context 길이별 메모리`),children:[[20,25,30,35].map(e=>j.jsxs(`g`,{children:[j.jsx(`line`,{x1:0,x2:560,y1:c(2**e),y2:c(2**e),className:`axis`}),j.jsx(`text`,{x:-6,y:c(2**e)+4,textAnchor:`end`,children:my(2**e)})]},e)),o.map(e=>j.jsx(`polyline`,{className:`line ${e.c}`,points:Array.from({length:65},(t,n)=>{let r=4+n/4;return`${s(r)},${c(e.f(2**r))}`}).join(` `)},e.c)),j.jsx(`line`,{x1:s(n),x2:s(n),y1:4,y2:190,className:`target`}),o.map(e=>j.jsx(`circle`,{className:`dot ${e.c}`,cx:s(n),cy:c(e.f(a)),r:5},e.c)),j.jsx(`text`,{x:0,y:210,children:`16 tokens`}),j.jsx(`text`,{x:560,y:210,textAnchor:`end`,children:`1,048,576 tokens`})]}),j.jsx(`div`,{className:`stats`,children:o.map(e=>j.jsxs(`div`,{className:`stat`,children:[j.jsx(`b`,{children:my(e.f(a))}),j.jsxs(`span`,{children:[j.jsx(`i`,{className:`key`,style:{background:`var(--${e.c})`}}),e.k]})]},e.c))})]})})}function g2(){let[e,t]=g.useState(2),[n,r]=g.useState(5),[i,a]=g.useState(20),o=e*i*Math.PI/180,s=n*i*Math.PI/180;return j.jsxs(uy,{title:E(`Position as an angle`,`각도로 나타낸 position`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:E(`Query position m`,`Query position m`),value:e,min:0,max:40,onChange:t}),j.jsx(Q,{label:E(`Key position n`,`Key position n`),value:n,min:0,max:40,onChange:r}),j.jsx(Q,{label:E(`θ per position`,`Position당 θ`),value:i,min:1,max:90,onChange:a,show:`${i}°`}),j.jsx(`button`,{type:`button`,disabled:Math.max(e,n)>=40,onClick:()=>{t(e+1),r(n+1)},children:E(`Shift both by 1`,`둘 다 1씩 이동`)})]}),note:E(`Both vectors start as (1, 0), so the unscaled score is exactly cos((n − m)θ).`,`두 벡터 모두 (1, 0)에서 시작하므로 scaling 전 score는 정확히 cos((n − m)θ)입니다.`),children:[j.jsxs(`svg`,{viewBox:`-20 -5 240 210`,role:`img`,"aria-label":E(`Rotated query and key`,`회전한 query와 key`),children:[j.jsx(`circle`,{cx:100,cy:100,r:78,className:`guide`}),j.jsx(hy,{x:Math.cos(s),y:Math.sin(s),color:`var(--s1)`,label:`key`}),j.jsx(hy,{x:Math.cos(o),y:Math.sin(o),color:`var(--s2)`,label:`query`,r:58})]}),j.jsxs(`div`,{className:`stats`,children:[j.jsx(dy,{label:E(`query angle mθ`,`query 각도 mθ`),value:`${e*i}°`}),j.jsx(dy,{label:E(`key angle nθ`,`key 각도 nθ`),value:`${n*i}°`}),j.jsx(dy,{label:E(`gap (n − m)θ`,`차이 (n − m)θ`),value:`${(n-e)*i}°`}),j.jsx(dy,{label:`score q · k`,value:Math.cos(s-o).toFixed(3)})]})]})}var _2=32,v2=64;function y2(){let[e,t]=g.useState(4),[n,r]=g.useState(8),i=xe(_2,10**e),a=Math.round(2*Math.PI/i[i.length-1]).toLocaleString(`en-US`),o=e=>i.reduce((t,n)=>t+Math.cos(e*n),0)/i.length,s=Array.from({length:v2},(e,t)=>`${t*600/63},${70-60*o(t)}`).join(` `);return j.jsx(uy,{title:E(`Sixteen clocks`,`시계 16개`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:`Base`,value:e,min:2,max:7,step:.5,onChange:t,show:Math.round(10**e).toLocaleString(`en-US`)}),j.jsx(Q,{label:E(`Token gap`,`Token 간격`),value:n,min:0,max:63,onChange:r})]}),note:E(`Head size ${_2}, so ${_2/2} pairs. Pair 0 always repeats every 6.3 tokens. The slowest pair here repeats every ${a} tokens.`,`Head 크기가 ${_2}이므로 쌍은 ${_2/2}개입니다. 쌍 0은 항상 6.3 tokens마다 반복됩니다. 여기서 가장 느린 쌍은 ${a} tokens마다 반복됩니다.`),children:j.jsxs(`div`,{className:`wide`,children:[j.jsxs(`h4`,{children:[E(`cos(gap · θᵢ) for each pair`,`각 쌍의 cos(gap · θᵢ)`),` `,j.jsxs(`span`,{className:`legend`,children:[j.jsx(`i`,{style:{background:`var(--s1)`}}),`−1 `,j.jsx(`i`,{style:{background:`var(--neutral)`}}),`0 `,j.jsx(`i`,{style:{background:`var(--s2)`}}),`+1`]})]}),j.jsxs(`svg`,{viewBox:`-52 0 660 180`,role:`img`,"aria-label":E(`Heatmap of cosine by pair and gap`,`쌍과 간격별 cosine heatmap`),children:[i.map((e,t)=>Array.from({length:v2},(n,r)=>j.jsx(`rect`,{x:r*600/v2,y:t*10,width:600/v2,height:9,style:{fill:py(Math.cos(r*e))},children:j.jsx(`title`,{children:`pair ${t}, gap ${r}: ${Math.cos(r*e).toFixed(2)}`})},`${t}-${r}`))),j.jsx(`text`,{x:-4,y:9,textAnchor:`end`,children:E(`pair 0`,`쌍 0`)}),j.jsx(`text`,{x:-4,y:159,textAnchor:`end`,children:E(`pair 15`,`쌍 15`)}),j.jsx(`rect`,{x:n*600/v2,y:0,width:600/v2,height:160,className:`cursor`}),j.jsx(`text`,{x:0,y:174,children:E(`gap 0`,`간격 0`)}),j.jsx(`text`,{x:600,y:174,textAnchor:`end`,children:E(`gap 63`,`간격 63`)})]}),j.jsxs(`h4`,{children:[E(`Average over all pairs: similarity of identical content at this gap`,`모든 쌍의 평균: 이 간격에서 같은 내용의 유사도`),` = `,o(n).toFixed(3)]}),j.jsxs(`svg`,{viewBox:`-52 0 660 140`,role:`img`,"aria-label":E(`Average similarity by gap`,`간격별 평균 유사도`),children:[j.jsx(`line`,{x1:0,x2:600,y1:70,y2:70,className:`axis`}),j.jsx(`text`,{x:-4,y:14,textAnchor:`end`,children:`1`}),j.jsx(`text`,{x:-4,y:74,textAnchor:`end`,children:`0`}),j.jsx(`polyline`,{points:s,className:`line s1`}),j.jsx(`circle`,{cx:n*600/63,cy:70-60*o(n),r:5,className:`dot s1`})]})]})})}var b2={attention:()=>j.jsx(yy,{}),softmax:()=>j.jsx(xy,{}),shapes:()=>j.jsx(Sy,{}),visibility:()=>j.jsx(Ty,{}),kvcache:()=>j.jsx(Ey,{}),ropeRotate:()=>j.jsx(g2,{}),ropeFreq:()=>j.jsx(y2,{}),"memory:basic":()=>j.jsx(s2,{mode:`basic`}),"memory:gated":()=>j.jsx(s2,{mode:`gated`}),"memory:delta":()=>j.jsx(s2,{mode:`delta`}),"memory:full":()=>j.jsx(s2,{mode:`full`}),hops:()=>j.jsx(t2,{}),fixedpoint:()=>j.jsx(n2,{}),quant:()=>j.jsx(l2,{}),quantchannel:()=>j.jsx(d2,{}),budget:()=>j.jsx(m2,{}),hybrid:()=>j.jsx(h2,{})},x2=[[`Attention Is All You Need`,`1706.03762`],[`BERT`,`1810.04805`],[`GQA`,`2305.13245`],[`FlashAttention`,`2205.14135`],[`RoFormer (RoPE)`,`2104.09864`],[`Position Interpolation`,`2306.15595`],[`YaRN`,`2309.00071`],[`Transformers are RNNs (linear attention)`,`2006.16236`],[`RetNet`,`2307.08621`],[`Mamba-2`,`2405.21060`],[`Parallelizing Linear Transformers with the Delta Rule`,`2406.06484`],[`Gated Delta Networks`,`2412.06464`],[`Kimi Linear`,`2510.26692`],[`Universal Transformers`,`1807.03819`],[`Huginn: a recurrent depth approach`,`2502.05171`],[`Reasoning with Latent Thoughts`,`2502.17416`],[`Looped Transformers (survey)`,`2611.35712`],[`LLM.int8()`,`2208.07339`],[`SmoothQuant`,`2211.10438`],[`GPTQ`,`2210.17323`],[`AWQ`,`2306.00978`],[`QLoRA (NF4)`,`2305.14314`]],S2=e=>Math.round(e.lessons.reduce((e,t)=>e+t.minutes,0)/60*2)/2;function C2({progress:e,go:t,replace:n}){let[r,i]=g.useState(!1),a=function(e){if(e.active)return{label:`${E(`Continue`,`이어서 하기`)}: ${un.get(e.active.spec)?.title}`,route:{page:`assess`,id:e.active.spec}};for(let t of Tt){if(t.n===5&&!he(e,`midterm`))return{label:E(`Take the midterm`,`중간시험 보기`),route:{page:`assess`,id:`midterm`}};if(he(e,`quiz-${t.id}`))continue;let n=t.lessons.find(t=>!e.lessons[t.id]);return n?{label:`${n.id===`m1-l1`?E(`Start`,`시작`):E(`Continue`,`이어서 하기`)}: ${n.title}`,route:{page:`lesson`,id:n.id}}:{label:E(`Take the module ${t.n} quiz`,`모듈 ${t.n} 퀴즈 풀기`),route:{page:`assess`,id:`quiz-${t.id}`}}}return he(e,`final`)?{label:E(`See your certificate`,`수료증 보기`),route:{page:`certificate`}}:{label:E(`Take the final exam`,`기말시험 보기`),route:{page:`assess`,id:`final`}}}(e),o=[...Tt.map(e=>`quiz-${e.id}`),`midterm`,`final`],s=o.filter(t=>he(e,t)).length,c=(Tt.flatMap(e=>e.lessons).reduce((e,t)=>e+t.minutes,0)+Tt.length*25+sn.minutes+cn.minutes)/60,l=t=>{let n=ge(e,t);return n===null?``:`${Math.floor(n*100+1e-9)}%`},u=(t,n)=>j.jsxs(`li`,{className:`exam`,children:[j.jsxs(`div`,{children:[j.jsx(`b`,{children:un.get(t).title}),j.jsx(`span`,{children:n})]}),j.jsx(`span`,{children:l(t)}),j.jsx(`span`,{children:he(e,t)?j.jsx(`span`,{className:`ok`,children:E(`passed`,`통과`)}):fn(e,t)?E(`open`,`열림`):j.jsx(`span`,{className:`lock`,children:E(`locked`,`잠김`)})})]});return j.jsxs(`article`,{children:[j.jsx(`h1`,{children:E(`From attention to modern hybrid models`,`Attention부터 최신 hybrid 모델까지`)}),j.jsx(`p`,{className:`lead`,children:E(`Eight modules on attention, encoders and decoders, RoPE, Gated DeltaNet, looped transformers and quantization. About ${Math.round(c)} hours, if you do the labs and work the problems on paper.`,`Attention, encoder와 decoder, RoPE, Gated DeltaNet, looped transformer, quantization을 다루는 8개 모듈입니다. 실습을 해 보고 문제를 종이에 직접 풀면 약 ${Math.round(c)}시간이 걸립니다.`)}),j.jsx(`p`,{children:j.jsx(`button`,{className:`primary`,onClick:()=>t(a.route),children:a.label})}),j.jsx(`div`,{className:`meter`,role:`progressbar`,"aria-valuemin":0,"aria-valuemax":o.length,"aria-valuenow":s,"aria-label":E(`Graded work passed`,`통과한 평가`),children:j.jsx(`i`,{style:{width:`${100*s/o.length}%`}})}),j.jsx(`p`,{className:`small`,children:E(`${s} of ${o.length} graded parts passed. To complete the course, score 80% on each quiz and 75% on the midterm and the timed final. Each pass unlocks the next part. If you already know a module, you can go straight to its quiz.`,`평가 ${o.length}개 중 ${s}개를 통과했습니다. 수료하려면 각 퀴즈에서 80%, 중간시험과 시간 제한이 있는 기말시험에서 75% 이상을 받아야 합니다. 하나를 통과하면 다음 단계가 열립니다. 이미 아는 모듈은 바로 퀴즈를 봐도 됩니다.`)}),j.jsxs(`ol`,{className:`modules`,children:[Tt.map(n=>{let r=dn(e,n),i=n.lessons.filter(t=>e.lessons[t.id]).length;return j.jsxs(g.Fragment,{children:[j.jsxs(`li`,{children:[j.jsxs(`div`,{children:[j.jsxs(`button`,{className:`link`,disabled:!r,onClick:()=>t({page:`lesson`,id:(n.lessons.find(t=>!e.lessons[t.id])??n.lessons[0]).id}),children:[n.n,`. `,n.title]}),j.jsx(`span`,{children:n.blurb}),j.jsx(`small`,{children:E(`${i} of ${n.lessons.length} lessons, about ${S2(n)} hours`,`레슨 ${n.lessons.length}개 중 ${i}개 완료, 약 ${S2(n)}시간`)})]}),j.jsx(`span`,{children:l(ln(n).id)}),j.jsx(`span`,{children:he(e,ln(n).id)?j.jsx(`span`,{className:`ok`,children:E(`passed`,`통과`)}):r?E(`open`,`열림`):j.jsx(`span`,{className:`lock`,children:E(`locked`,`잠김`)})})]}),n.n===4&&u(`midterm`,E(`Modules 1 to 4, 45 minutes`,`모듈 1~4, 45분`))]},n.id)}),u(`final`,E(`All modules, 90 minutes`,`전체 모듈, 90분`))]}),j.jsxs(`details`,{children:[j.jsx(`summary`,{children:E(`Sources and further reading`,`출처와 더 읽을거리`)}),j.jsx(`p`,{children:E(`The app works offline, so these are listed with their arXiv numbers. Configuration values for Qwen3-Next come from its public model card.`,`앱이 오프라인에서도 동작하도록 링크 대신 arXiv 번호를 적었습니다. Qwen3-Next의 설정값은 공개 model card에서 가져왔습니다.`)}),j.jsx(`p`,{children:E(`The read-aloud voice (English only) is Heart v2g+ from MesmerTools, based on Paradee by Sahil Mahendrakar and Kokoro by hexgrad, Apache 2.0 licence.`,`읽어 주기 음성(영어 전용)은 MesmerTools의 Heart v2g+이며, Sahil Mahendrakar의 Paradee와 hexgrad의 Kokoro를 바탕으로 합니다(Apache 2.0 라이선스).`)}),j.jsx(`ul`,{children:x2.map(([e,t])=>j.jsxs(`li`,{children:[e,`, arXiv `,t]},t))})]}),j.jsx(w2,{progress:e,replace:n}),j.jsxs(`details`,{children:[j.jsx(`summary`,{children:E(`Reset progress`,`진도 초기화`)}),r?j.jsxs(`p`,{children:[E(`This deletes all scores and completed lessons.`,`모든 점수와 완료한 레슨 기록이 삭제됩니다.`),` `,j.jsx(`button`,{className:`danger`,onClick:()=>{n(ce()),i(!1)},children:E(`Delete everything`,`모두 삭제`)}),` `,j.jsx(`button`,{onClick:()=>i(!1),children:E(`Cancel`,`취소`)})]}):j.jsx(`p`,{children:j.jsx(`button`,{onClick:()=>i(!0),children:E(`Reset…`,`초기화…`)})})]})]})}function w2({progress:e,replace:t}){let[n,r]=g.useState(``),[i,a]=g.useState(``),o=JSON.stringify(e);return j.jsxs(`details`,{children:[j.jsx(`summary`,{children:E(`Back up or move your progress`,`진도 백업 및 옮기기`)}),j.jsx(`p`,{children:E(`Progress is saved automatically, but only on this device and in this browser or app. To back it up or continue elsewhere, copy this text and paste it there.`,`진도는 자동으로 저장되지만 이 기기의 이 브라우저나 앱에만 남습니다. 백업하거나 다른 곳에서 이어서 하려면 이 텍스트를 복사해 그곳에 붙여 넣으세요.`)}),j.jsxs(`label`,{className:`transfer`,children:[E(`Your progress`,`내 진도`),j.jsx(`textarea`,{readOnly:!0,rows:3,value:o,onFocus:e=>e.target.select()})]}),j.jsx(`p`,{children:j.jsx(`button`,{onClick:()=>navigator.clipboard.writeText(o).then(()=>a(E(`Copied. Paste it into the same place on your other device.`,`복사했습니다. 다른 기기의 같은 자리에 붙여 넣으세요.`)),()=>a(E(`Copying was blocked. Select the text in the first box and copy it yourself.`,`복사가 차단되었습니다. 첫 번째 칸의 텍스트를 직접 선택해 복사하세요.`))),children:E(`Copy progress`,`진도 복사`)})}),j.jsxs(`label`,{className:`transfer`,children:[E(`Progress to restore`,`복원할 진도`),j.jsx(`textarea`,{rows:3,value:n,spellCheck:!1,autoCapitalize:`off`,autoCorrect:`off`,onChange:e=>r(e.target.value)})]}),j.jsx(`p`,{children:j.jsx(`button`,{disabled:!n.trim(),onClick:()=>{try{t(pe(n.trim())),r(``),a(E(`Restored. Your scores and lessons are now the ones you pasted.`,`복원했습니다. 이제 붙여 넣은 점수와 레슨 기록을 사용합니다.`))}catch(e){a(e instanceof SyntaxError?E(`That text is not complete progress data. Copy all of it and try again.`,`진도 데이터가 완전하지 않습니다. 전체를 복사해 다시 시도하세요.`):e.message)}},children:E(`Replace my progress with this`,`내 진도를 이것으로 바꾸기`)})}),j.jsx(`p`,{role:`status`,children:i})]})}function T2({id:e,progress:t,go:n,complete:r}){let{lesson:i,module:a}=an.get(e),o=g.useMemo(()=>i.body.split(/^@lab (.+)$/m),[i,ne()]),s=g.useRef(null),c=a.lessons.indexOf(i),l=a.lessons[c+1];return j.jsxs(`article`,{className:`lesson`,ref:s,children:[j.jsxs(`p`,{className:`eyebrow`,"data-silent":!0,children:[E(`Module ${a.n}, lesson ${c+1} of ${a.lessons.length} · about ${i.minutes} minutes`,`모듈 ${a.n}, 레슨 ${c+1}/${a.lessons.length} · 약 ${i.minutes}분`),t.lessons[e]?E(` · completed`,` · 완료`):``]}),j.jsx(`h1`,{children:i.title}),j.jsx(Sr,{root:s,label:`Listen to this lesson`}),o.map((e,t)=>t%2?j.jsx(g.Fragment,{children:b2[e.trim()]()},t):e.trim()&&j.jsx(ny,{text:e},t)),j.jsxs(`div`,{className:`actions`,children:[c>0&&j.jsx(`button`,{onClick:()=>n({page:`lesson`,id:a.lessons[c-1].id}),children:E(`Previous`,`이전`)}),j.jsx(`button`,{className:`primary`,onClick:()=>{r(),n(l?{page:`lesson`,id:l.id}:{page:`assess`,id:`quiz-${a.id}`})},children:l?E(`Complete and continue: ${l.title}`,`완료하고 계속하기: ${l.title}`):E(`Complete and go to the quiz`,`완료하고 퀴즈로 가기`)}),!l&&j.jsx(`button`,{onClick:()=>{r(),n({page:`practice`,id:a.id})},children:E(`Practise first`,`먼저 연습하기`)})]})]})}function E2({progress:e,rename:t}){let n=(e.results.final??[]).find(e=>e.passed);if(!n)return j.jsxs(`article`,{children:[j.jsx(`h1`,{children:E(`Certificate`,`수료증`)}),j.jsx(`p`,{children:E(`Pass the final exam to unlock this page.`,`기말시험을 통과하면 이 페이지가 열립니다.`)})]});let r=Tt.reduce((t,n)=>t+ge(e,`quiz-${n.id}`),0)/Tt.length;return j.jsxs(`article`,{children:[j.jsxs(`label`,{className:`number noprint`,children:[E(`Name on the certificate`,`수료증에 넣을 이름`),` `,j.jsx(`input`,{type:`text`,value:e.name,maxLength:80,onChange:e=>t(e.target.value)})]}),j.jsxs(`section`,{className:`certificate`,children:[j.jsx(`p`,{children:E(`Certificate of completion`,`수료증`)}),j.jsx(`h1`,{children:e.name.trim()||E(`Your name`,`이름`)}),j.jsx(`p`,{children:E(`passed the coursework`,`위 사람은 아래 과정을 통과했습니다`)}),j.jsx(`h2`,{children:E(`From attention to modern hybrid models`,`Attention부터 최신 hybrid 모델까지`)}),j.jsxs(`dl`,{children:[j.jsxs(`div`,{children:[j.jsx(`dt`,{children:E(`Quizzes, average`,`퀴즈 평균`)}),j.jsxs(`dd`,{children:[Math.floor(r*100+1e-9),`%`]})]}),j.jsxs(`div`,{children:[j.jsx(`dt`,{children:E(`Midterm`,`중간시험`)}),j.jsxs(`dd`,{children:[Math.floor(ge(e,`midterm`)*100+1e-9),`%`]})]}),j.jsxs(`div`,{children:[j.jsx(`dt`,{children:E(`Final exam`,`기말시험`)}),j.jsxs(`dd`,{children:[Math.floor(ge(e,`final`)*100+1e-9),`%`]})]})]}),j.jsx(`p`,{children:new Date(n.at).toLocaleDateString(E(`en-US`,`ko-KR`),{dateStyle:`long`})}),j.jsx(`p`,{className:`small`,children:E(`A personal self-study record, not an accredited qualification.`,`개인 학습 기록이며 공인 자격이 아닙니다.`)})]})]})}n.createRoot(document.getElementById(`root`)).render(j.jsx(function(){let[e,t]=g.useState(null),[n,r]=g.useState(``),[i,a]=g.useState(``),[o,s]=g.useState({page:`home`}),[c,l]=g.useState(null),u=g.useRef(null),d=g.useRef(null),f=g.useRef(null),[p,m]=g.useState(!1),[h,v]=g.useState(ne()),y=h===`en`?`ko`:`en`,b=j.jsx(`button`,{className:`lang`,lang:y,onClick:()=>{re(y),v(y)},children:y===`ko`?`한국어`:`English`}),S=g.useCallback(e=>{u.current=e,t(e)},[]);g.useEffect(()=>{let e=()=>de().then(S,e=>a(String(e)));return e(),function(e){if(ue())return()=>void 0;navigator.storage?.persist?.().catch(()=>!1);let t=t=>{(t.key===le||t.key===null)&&e()};return addEventListener(`storage`,t),()=>removeEventListener(`storage`,t)}(e)},[S]);let C=g.useCallback(e=>{let t=e(u.current);S(t),function(e){let t=JSON.stringify(e),n=me.then(async()=>{if(ue()){let{invoke:e}=await se(async()=>{let{invoke:e}=await import(`./core-CwxXejkd.js`);return{invoke:e}},[],import.meta.url);await e(`save_progress`,{data:t})}else localStorage.setItem(le,t)});return me=n.catch(()=>void 0),n}(t).then(()=>r(``),e=>r(E(`Your progress could not be saved: ${e}`,`진도를 저장하지 못했습니다: ${e}`)))},[S]),w=g.useCallback(e=>{_.flushSync(()=>{s(e),l(null),m(!1)}),d.current?.scrollTo(0,0),d.current?.focus()},[]),T=g.useCallback(e=>{history.pushState(e,``),w(e)},[w]);if(g.useEffect(()=>{let e=e=>w(e.state??{page:`home`});return addEventListener(`popstate`,e),()=>removeEventListener(`popstate`,e)},[w]),g.useEffect(()=>{if(!p)return;f.current?.focus();let e=e=>{e.key===`Escape`&&m(!1)};return addEventListener(`keydown`,e),()=>removeEventListener(`keydown`,e)},[p]),i)return j.jsxs(`main`,{className:`center`,children:[j.jsx(`h1`,{children:E(`Your saved progress could not be read`,`저장된 진도를 읽을 수 없습니다`)}),j.jsx(`p`,{children:i}),j.jsx(`p`,{children:E(`Nothing has been changed. Close the app if you want to inspect or back up the file first.`,`바뀐 것은 없습니다. 파일을 먼저 확인하거나 백업하려면 앱을 닫으세요.`)}),j.jsx(`button`,{onClick:()=>{a(``),S(ce())},children:E(`Continue with empty progress (replaces the file at the next save)`,`빈 진도로 계속하기 (다음에 저장할 때 파일을 덮어씁니다)`)})]});if(!e)return j.jsx(`main`,{className:`center`,children:E(`Loading…`,`불러오는 중…`)});let ee=t=>{let n=un.get(t),r=(e.results[t]??[]).slice(-1).flatMap(e=>e.ids),i=crypto.getRandomValues(new Uint32Array(1))[0],a={spec:t,seed:i,ids:x(n,Et,i,r),startedAt:Date.now(),responses:{}};C(e=>({...e,active:a})),l(null),d.current?.scrollTo(0,0)},te=(e,t)=>{C(n=>({...n,active:null,results:{...n.results,[t.attempt.spec]:[...n.results[t.attempt.spec]??[],e]}})),l(t),d.current?.scrollTo(0,0)},D=o.page===`lesson`?an.get(o.id).module.id:o.page===`practice`?o.id:o.page===`assess`?o.id.replace(`quiz-`,``):``,ie=(t,n)=>j.jsxs(`button`,{className:`nav-exam`,disabled:!fn(e,t),"aria-current":o.page===`assess`&&o.id===t?`page`:void 0,onClick:()=>T({page:`assess`,id:t}),children:[he(e,t)?`✓ `:``,n,!fn(e,t)&&j.jsx(`span`,{className:`lock`,children:E(`locked`,`잠김`)})]});return j.jsxs(`div`,{className:p?`app menu-open`:`app`,children:[j.jsxs(`div`,{className:`topbar`,children:[j.jsx(`button`,{"aria-expanded":p,"aria-controls":`course-nav`,onClick:()=>m(!p),children:p?E(`Close`,`닫기`):E(`Course menu`,`코스 메뉴`)}),j.jsx(`button`,{className:`topbar-title`,onClick:()=>T({page:`home`}),children:`Transformer Coursework`}),b]}),p&&j.jsx(`div`,{className:`scrim`,onClick:()=>m(!1)}),j.jsxs(`nav`,{id:`course-nav`,ref:f,tabIndex:-1,"aria-label":E(`Course`,`코스`),children:[j.jsxs(`div`,{className:`brand-row`,children:[j.jsx(`button`,{className:`brand`,onClick:()=>T({page:`home`}),children:`Transformer Coursework`}),b]}),Tt.map(t=>{let n=dn(e,t),r=`quiz-${t.id}`;return j.jsxs(`div`,{children:[j.jsxs(`details`,{open:D===t.id,children:[j.jsxs(`summary`,{children:[j.jsxs(`span`,{children:[t.n,`. `,t.title]}),he(e,r)?j.jsx(`span`,{className:`ok`,children:E(`passed`,`통과`)}):!n&&j.jsx(`span`,{className:`lock`,children:E(`locked`,`잠김`)})]}),t.lessons.map(t=>j.jsxs(`button`,{disabled:!n,"aria-current":o.page===`lesson`&&o.id===t.id?`page`:void 0,onClick:()=>T({page:`lesson`,id:t.id}),children:[j.jsx(`i`,{children:e.lessons[t.id]?`✓`:``}),t.title]},t.id)),j.jsxs(`button`,{disabled:!n,"aria-current":o.page===`practice`&&o.id===t.id?`page`:void 0,onClick:()=>T({page:`practice`,id:t.id}),children:[j.jsx(`i`,{}),E(`Practice (not graded)`,`연습 (채점 없음)`)]}),j.jsxs(`button`,{disabled:!n,"aria-current":o.page===`assess`&&o.id===r?`page`:void 0,onClick:()=>T({page:`assess`,id:r}),children:[j.jsx(`i`,{children:he(e,r)?`✓`:``}),E(`Graded quiz`,`채점 퀴즈`)]})]},`${t.id}-${D===t.id}`),t.n===4&&ie(`midterm`,E(`Midterm exam`,`중간시험`))]},t.id)}),ie(`final`,E(`Final exam`,`기말시험`)),j.jsxs(`button`,{className:`nav-exam`,disabled:!he(e,`final`),onClick:()=>T({page:`certificate`}),children:[E(`Certificate`,`수료증`),!he(e,`final`)&&j.jsx(`span`,{className:`lock`,children:E(`locked`,`잠김`)})]})]}),j.jsxs(`main`,{ref:d,tabIndex:-1,inert:p,children:[n&&j.jsx(`p`,{className:`banner bad`,role:`alert`,children:n}),o.page===`home`&&j.jsx(C2,{progress:e,go:T,replace:e=>C(()=>e)}),o.page===`lesson`&&j.jsx(T2,{id:o.id,progress:e,go:T,complete:()=>C(e=>({...e,lessons:{...e.lessons,[o.id]:Date.now()}}))},o.id),o.page===`practice`&&j.jsx(cy,{moduleId:o.id},o.id),o.page===`assess`&&j.jsx(sy,{id:o.id,progress:e,review:c,go:T,start:()=>ee(o.id),finish:te,respond:(e,t)=>C(n=>n.active?{...n,active:{...n.active,responses:{...n.active.responses,[e]:t}}}:n),abandon:()=>C(e=>({...e,active:null}))},o.id),o.page===`certificate`&&j.jsx(E2,{progress:e,rename:e=>C(t=>({...t,name:e}))})]})]})},{}));
+Please report this to https://github.com/markedjs/marked.`;if(e){let e=`<p>An error occurred:</p><pre>`+n0(i,!0)+`</pre>`;return t?Promise.resolve(e):e}try{r.message=i}catch{}if(t)return Promise.reject(r);throw r}}},wv=new Cv;function Tv(e,t){return wv.parse(e,t)}Tv.options=Tv.setOptions=function(e){return wv.setOptions(e),Tv.defaults=wv.defaults,oh(Tv.defaults),Tv},Tv.getDefaults=ih,Tv.defaults=ah,Tv.use=function(...e){return wv.use(...e),Tv.defaults=wv.defaults,oh(Tv.defaults),Tv},Tv.walkTokens=function(e,t){return wv.walkTokens(e,t)},Tv.parseInline=function(e,t){return wv.parseInline(e,t)},Tv.Parser=_v,Tv.parser=_v.parse,Tv.Renderer=hv,Tv.TextRenderer=gv,Tv.Lexer=pv,Tv.lexer=pv.lex,Tv.Tokenizer=Z,Tv.Hooks=vv,Tv.parse=Tv,Tv.options,Tv.setOptions,Tv.walkTokens,Tv.parseInline,_v.parse,pv.lex,Cr.registerLanguage(`python`,function(e){let t=e.regex,n=/[\p{XID_Start}_]\p{XID_Continue}*/u,r=t.concat(n,`(?:`,/[ \t]*\.[ \t]*/,n,`)*`),i=t.concat(/[ \t]*/,t.either(t.concat(/(?:\.[ \t]*)*/,r,/[ \t]+/),/(?:\.[ \t]*)+/),/import\b/),a=`and.as.assert.async.await.break.case.class.continue.def.del.elif.else.except.finally.for.from.global.if.import.in.is.lambda.lazy.match.nonlocal|10.not.or.pass.raise.return.try.while.with.yield`.split(`.`),o={$pattern:/[A-Za-z]\w+|__\w+__/,keyword:a,built_in:`__import__.abs.aiter.all.anext.any.ascii.bin.bool.breakpoint.bytearray.bytes.callable.chr.classmethod.compile.complex.delattr.dict.dir.divmod.enumerate.eval.exec.filter.float.format.frozendict.frozenset.getattr.globals.hasattr.hash.help.hex.id.input.int.isinstance.issubclass.iter.len.list.locals.map.max.memoryview.min.next.object.oct.open.ord.pow.print.property.range.repr.reversed.round.sentinel.set.setattr.slice.sorted.staticmethod.str.sum.super.tuple.type.vars.zip`.split(`.`),literal:[`__debug__`,`Ellipsis`,`False`,`None`,`NotImplemented`,`True`],type:[`Any`,`Callable`,`Coroutine`,`Dict`,`List`,`Literal`,`Generic`,`Optional`,`Sequence`,`Set`,`Tuple`,`Type`,`Union`]},s={variants:[{match:[/^[ \t]{0,40}/,/>>> /],scope:{2:`meta`}},{match:/^\.\.\. /,scope:`meta`}]},c={className:`subst`,begin:/\{/,end:/\}/,keywords:o,illegal:/#/},l={begin:/:/,end:/(?=\})/,contains:[]},u={begin:/\{/,end:/\}/,keywords:o,contains:[]},d={begin:/\(/,end:/\)/,keywords:o,contains:[]},f={begin:/\[/,end:/\]/,keywords:o,contains:[]},p={begin:/\{\{/,relevance:0},m={begin:/\\[^{]/},h={begin:/\\N\{[^{}\n]*\}/},g={className:`string`,contains:[e.BACKSLASH_ESCAPE],variants:[{begin:/([uU]|[bB]|[rR]|[bB][rR]|[rR][bB])?'''/,end:/'''/,contains:[e.BACKSLASH_ESCAPE,s],relevance:10},{begin:/([uU]|[bB]|[rR]|[bB][rR]|[rR][bB])?"""/,end:/"""/,contains:[e.BACKSLASH_ESCAPE,s],relevance:10},{begin:/[fFtT]'''/,end:/'''/,contains:[h,m,s,p,c]},{begin:/[fFtT]"""/,end:/"""/,contains:[h,m,s,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])'''/,end:/'''/,contains:[m,s,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])"""/,end:/"""/,contains:[m,s,p,c]},{begin:/([uU]|[rR])'/,end:/'/,relevance:10},{begin:/([uU]|[rR])"/,end:/"/,relevance:10},{begin:/([bB]|[bB][rR]|[rR][bB])'/,end:/'/},{begin:/([bB]|[bB][rR]|[rR][bB])"/,end:/"/},{begin:/[fFtT]'/,end:/'/,contains:[h,m,p,c]},{begin:/[fFtT]"/,end:/"/,contains:[h,m,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])'/,end:/'/,contains:[m,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])"/,end:/"/,contains:[m,p,c]},e.APOS_STRING_MODE,e.QUOTE_STRING_MODE]},_=`[0-9](_?[0-9])*`,v=`(\\b(${_}))?\\.(${_})|\\b(${_})\\.`,y=`\\b|${a.join(`|`)}`,b={className:`number`,relevance:0,variants:[{begin:`(\\b(${_})|(${v}))[eE][+-]?(${_})[jJ]?(?=${y})`},{begin:`(${v})[jJ]?`},{begin:`\\b([1-9](_?[0-9])*|0+(_?0)*)[lLjJ]?(?=${y})`},{begin:`\\b0[bB](_?[01])+[lL]?(?=${y})`},{begin:`\\b0[oO](_?[0-7])+[lL]?(?=${y})`},{begin:`\\b0[xX](_?[0-9a-fA-F])+[lL]?(?=${y})`},{begin:`\\b(${_})[jJ](?=${y})`}]},x={className:`comment`,begin:t.lookahead(/# type:/),end:/$/,keywords:o,contains:[{begin:/# type:/},{begin:/#/,end:/\b\B/,endsWithParent:!0}]},S={className:`params`,variants:[{className:``,begin:/\(\s*\)/,skip:!0},{begin:/\(/,end:/\)/,excludeBegin:!0,excludeEnd:!0,keywords:o,contains:[`self`,s,b,g,e.HASH_COMMENT_MODE]}]};return l.contains=[c,b],d.contains=[`self`,f,u,g,b,s],f.contains=[`self`,d,u,g,b,s],u.contains=[`self`,d,f,g,b,s],c.contains=[l,d,f,u,g,b,s],{name:`Python`,aliases:[`py`,`gyp`,`ipython`],unicodeRegex:!0,keywords:o,illegal:/(<\/|\?)|=>/,contains:[s,b,{scope:`variable.language`,match:/\bself\b/},{beginKeywords:`if`,relevance:0},{match:/\bor\b/,scope:`keyword`},{begin:t.either(/\bimport\b/,t.concat(/\bfrom\b/,t.lookahead(i))),end:/$/,keywords:`from import as`,contains:[e.HASH_COMMENT_MODE]},{match:[/\./,n,/(?=\s*\()/],scope:{2:`title.function.invoke`}},{match:[/\./,n,/(?!\s*[\(\[])/],scope:{2:`property`}},g,x,e.HASH_COMMENT_MODE,{match:[/\bdef/,/\s+/,n],scope:{1:`keyword`,3:`title.function`},contains:[S]},{variants:[{match:[/\bclass/,/\s+/,n,/\s*/,/\(\s*/,n,/\s*\)/]},{match:[/\bclass/,/\s+/,n]}],scope:{1:`keyword`,3:`title.class`,6:`title.class.inherited`}},{className:`meta`,begin:/^[\t ]*@/,end:/(?=#)|$/,contains:[b,S,g]}]}});var Ev=(e,t)=>rh.renderToString(e,{displayMode:t,throwOnError:!0,strict:!1}),ey=e=>Cr.highlight(e,{language:`python`}).value,ty=new Cv({extensions:[{name:`shapes`,level:`block`,start:e=>e.indexOf(`@shapes `),tokenizer(e){let t=/^@shapes (.+)(?:\n|$)/.exec(e);return t?{type:`shapes`,raw:t[0],text:t[1]}:void 0},renderer:e=>(e=>`<div class="shapes" aria-hidden="true">${e.split(` ; `).map(e=>{let t=/^\$(.+)\$ (\d+)x(\d+) ([a-z])(?:@(\w+))?(?: \| (.+))?$/.exec(e.trim());return t?{tex:t[1],rows:+t[2],cols:+t[3],color:t[4],on:t[5]??``,size:t[6]??``}:{op:e.trim()}}).map(e=>`op`in e?`<span class="op">${e.op.replace(/^\$(.+)\$$/,(e,t)=>Ev(t,!1))}</span>`:`<span class="shape"><b>${Ev(e.tex,!1)}</b><span class="cells-${e.color}" style="grid-template-columns:repeat(${e.cols},1fr)">${Array.from({length:e.rows*e.cols},(t,n)=>`<i${((e,t,n,r)=>!e||(e===`diag`?t===n:e===`tril`?n<=t:e===`perm`?n===(t+1)%r:e===`pairs`?(n>>1)%2==0:e[0]===`r`?t===e.slice(1)-1:n===e.slice(1)-1))(e.on,Math.floor(n/e.cols),n%e.cols,e.rows)?``:` class="off"`}></i>`).join(``)}</span><small>${e.size?Ev(e.size,!1):``}</small></span>`).join(``)}</div>`)(e.text)},{name:`mathBlock`,level:`block`,start:e=>e.indexOf(`$$`),tokenizer(e){let t=/^\$\$([\s\S]+?)\$\$(?:\n|$)/.exec(e);return t?{type:`mathBlock`,raw:t[0],text:t[1].trim()}:void 0},renderer:e=>`<div class="math">${Ev(e.text,!0)}</div>`},{name:`mathInline`,level:`inline`,start:e=>e.indexOf(`$`),tokenizer(e){let t=/^\$(?!\s|\$)((?:\\.|[^$\\\n])+?)\$(?!\d)/.exec(e);return t?{type:`mathInline`,raw:t[0],text:t[1]}:void 0},renderer:e=>Ev(e.text,!1)}],renderer:{code:({text:e,lang:t})=>t===`python`&&`<pre><code class="hljs">${ey(e)}</code></pre>`}}),ny=g.memo(function({text:e,inline:t}){let n=g.useMemo(()=>t?(e=>ty.parseInline(e,{async:!1}))(e):(e=>ty.parse(e,{async:!1}))(e),[e,t]);return t?j.jsx(`span`,{dangerouslySetInnerHTML:{__html:n}}):j.jsx(`div`,{className:`prose`,dangerouslySetInnerHTML:{__html:n}})}),ry=e=>e.ids.map(t=>S(rn(t),e.seed)),iy=e=>`${Math.floor(100*e+1e-9)}%`;function ay({q:e,n:t,res:n,onChange:r,reveal:i,go:a}){let o=g.useRef(null),s=i&&w(e,n),c=(e.correct?.length??0)>1,l=Array.isArray(n)?n:[];return j.jsxs(`fieldset`,{ref:o,className:`question ${i?s?`right`:`wrong`:``}`,disabled:!r,children:[j.jsxs(`legend`,{children:[t!==void 0&&j.jsx(`span`,{className:`num`,children:t}),i&&j.jsx(`b`,{className:`mark`,children:s?E(`✓ Correct`,`✓ 정답`):E(`✗ Not correct`,`✗ 오답`)})]}),j.jsx(ny,{text:e.prompt}),e.code&&j.jsx(`pre`,{children:j.jsx(`code`,{className:`hljs`,dangerouslySetInnerHTML:{__html:ey(e.code)}})}),c&&!/select all|모두 고르/i.test(e.prompt)&&j.jsx(`p`,{className:`small`,children:E(`Select all that apply.`,`해당하는 것을 모두 고르세요.`)}),e.options?e.options.map((t,n)=>j.jsxs(`label`,{className:`option ${i&&e.correct.includes(n)?`key`:``}`,children:[j.jsx(`input`,{type:c?`checkbox`:`radio`,name:e.id,checked:l.includes(n),onChange:()=>r?.(c?l.includes(n)?l.filter(e=>e!==n):[...l,n]:[n])}),j.jsx(ny,{inline:!0,text:t}),i&&e.correct.includes(n)&&j.jsx(`span`,{className:`ans`,children:E(`correct answer`,`정답`)})]},n)):j.jsxs(`label`,{className:`number`,children:[E(`Your answer`,`답`),j.jsx(`input`,{type:`text`,autoComplete:`off`,autoCapitalize:`off`,autoCorrect:`off`,enterKeyHint:`done`,spellCheck:!1,value:typeof n==`string`?n:``,onChange:e=>r?.(e.target.value)}),e.unit,i&&!s&&j.jsxs(`span`,{className:`ans`,children:[E(`correct answer`,`정답`),`: `,C(e.answer),` `,e.unit]})]}),i&&j.jsxs(`div`,{className:`why`,children:[j.jsx(ny,{text:e.why}),a&&j.jsxs(`button`,{type:`button`,className:`link`,onClick:()=>a({page:`lesson`,id:e.lesson}),children:[E(`Review lesson`,`레슨 복습`),`: `,an.get(e.lesson).lesson.title]})]}),j.jsx(Sr,{root:o,label:`Listen to this question`})]})}function oy({end:e,onEnd:t}){let[n,r]=g.useState(Date.now()),i=g.useRef(t);i.current=t,g.useEffect(()=>{let e=setInterval(()=>r(Date.now()),500);return()=>clearInterval(e)},[]);let a=Math.max(0,e-n);g.useEffect(()=>{a===0&&i.current()},[a]);let o=Math.ceil(a/1e3);return j.jsxs(`span`,{className:o<300?`timer low`:`timer`,role:`timer`,children:[E(``,`남은 시간 `),Math.floor(o/60),`:`,String(o%60).padStart(2,`0`),E(` left`,``)]})}function sy({id:e,progress:t,review:n,go:r,start:i,respond:a,finish:o,abandon:s}){let c=un.get(e),l=t.active?.spec===e?t.active:null,u=g.useMemo(()=>l?ry(l):[],[l?.seed,l?.ids,ne()]),d=g.useMemo(()=>n?ry(n.attempt):[],[n,ne()]),[f,p]=g.useState(!1),m=g.useRef(0);if(l){let e=u.filter(e=>{let t=l.responses[e.id];return Array.isArray(t)?t.length>0:!!t?.trim()}).length,t=()=>{if(m.current===l.startedAt)return;m.current=l.startedAt,p(!1);let e=function(e,t,n,r){let i=n.filter(e=>w(e,t.responses[e.id])).length,a=i/n.length;return{score:a,right:i,total:n.length,passed:a>=e.pass-1e-9,at:r,ids:t.ids,timedOut:e.minutes?r>=t.startedAt+e.minutes*6e4:void 0}}(c,l,u,Date.now());o(e,{attempt:l,result:e})};return j.jsxs(`article`,{children:[j.jsxs(`header`,{className:`sticky`,children:[j.jsx(`h1`,{children:c.title}),j.jsx(`span`,{children:E(`${e} of ${u.length} answered`,`${u.length}문제 중 ${e}문제 답함`)}),c.minutes&&j.jsx(oy,{end:l.startedAt+c.minutes*6e4,onEnd:t})]}),u.map((e,t)=>j.jsx(ay,{q:e,n:t+1,res:l.responses[e.id],onChange:t=>a(e.id,t)},e.id)),j.jsx(`div`,{className:`actions`,children:f&&e<u.length?j.jsxs(j.Fragment,{children:[j.jsx(`p`,{role:`alert`,children:E(`${u.length-e} question${u.length-e>1?`s are`:` is`} unanswered and will count as wrong.`,`답하지 않은 ${u.length-e}문제는 오답으로 처리됩니다.`)}),j.jsx(`button`,{className:`primary`,onClick:t,children:E(`Submit anyway`,`그대로 제출`)}),j.jsx(`button`,{onClick:()=>p(!1),children:E(`Keep working`,`계속 풀기`)})]}):j.jsx(`button`,{className:`primary`,onClick:()=>e<u.length?p(!0):t(),children:E(`Submit for grading`,`채점 받기`)})})]})}if(n){let{result:a}=n,o=Tt.find(t=>`quiz-${t.id}`===e),s=a.passed?e===`final`?{label:E(`Get your certificate`,`수료증 받기`),route:{page:`certificate`}}:e===`midterm`?{label:E(`Start module 5`,`모듈 5 시작`),route:{page:`lesson`,id:Tt[4].lessons[0].id}}:o.n===4&&!he(t,`midterm`)?{label:E(`Go to the midterm`,`중간시험으로 가기`),route:{page:`assess`,id:`midterm`}}:o.n===8?{label:E(`Go to the final exam`,`기말시험으로 가기`),route:{page:`assess`,id:`final`}}:{label:E(`Start module ${o.n+1}`,`모듈 ${o.n+1} 시작`),route:{page:`lesson`,id:Tt[o.n].lessons[0].id}}:null,l=[...new Set(d.filter(e=>!w(e,n.attempt.responses[e.id])).map(e=>e.lesson))].sort();return j.jsxs(`article`,{children:[j.jsx(`h1`,{children:c.title}),j.jsxs(`div`,{className:`verdict ${a.passed?`good`:`bad`}`,role:`status`,children:[j.jsx(`b`,{children:a.passed?E(`✓ Pass`,`✓ 통과`):E(`✗ Not passed yet`,`✗ 아직 통과하지 못했습니다`)}),j.jsxs(`span`,{children:[E(`${a.right} of ${a.total} correct (${iy(a.score)}). You need ${iy(c.pass)}.`,`${a.total}문제 중 ${a.right}문제 정답 (${iy(a.score)}). 통과 기준은 ${iy(c.pass)}입니다.`),a.timedOut?E(` Time ran out, so the exam was submitted as it was.`,` 시간이 끝나 그 상태로 제출되었습니다.`):``]})]}),!a.passed&&l.length>0&&j.jsxs(`div`,{children:[j.jsx(`h2`,{children:E(`Review before you retry`,`다시 도전하기 전에 복습할 레슨`)}),j.jsx(`ul`,{children:l.map(e=>j.jsx(`li`,{children:j.jsx(`button`,{className:`link`,onClick:()=>r({page:`lesson`,id:e}),children:an.get(e).lesson.title})},e))})]}),j.jsxs(`div`,{className:`actions`,children:[s&&j.jsx(`button`,{className:`primary`,onClick:()=>r(s.route),children:s.label}),j.jsx(`button`,{className:s?``:`primary`,onClick:i,children:E(`Try again with new questions`,`새 문제로 다시 도전`)})]}),j.jsx(`h2`,{children:E(`Your answers`,`내 답안`)}),d.map((e,t)=>j.jsx(ay,{q:e,n:t+1,res:n.attempt.responses[e.id],reveal:!0,go:r},e.id))]})}let h=Math.ceil(c.pass*pn(c)-1e-9),_=t.active,v=t.results[e]??[],y=ge(t,e);return j.jsxs(`article`,{children:[j.jsx(`h1`,{children:c.title}),j.jsxs(`ul`,{className:`facts`,children:[j.jsxs(`li`,{children:[E(``,`총 `),j.jsx(`b`,{children:pn(c)}),E(` questions: concepts, numeric and shape problems, and PyTorch multiple choice`,`문제: 개념, 숫자와 shape 계산, PyTorch 객관식`)]}),j.jsxs(`li`,{children:[j.jsx(`b`,{children:iy(c.pass)}),E(` to pass (${h} correct)`,` 이상이면 통과 (${h}문제 정답)`)]}),j.jsx(`li`,{children:c.minutes?j.jsxs(j.Fragment,{children:[j.jsx(`b`,{children:E(`${c.minutes} minutes.`,`제한 시간 ${c.minutes}분.`)}),` `,E(`The clock keeps running if you leave or close the app.`,`다른 화면으로 가거나 앱을 닫아도 시간은 계속 흐릅니다.`)]}):j.jsxs(j.Fragment,{children:[j.jsx(`b`,{children:E(`No time limit.`,`시간 제한 없음.`)}),` `,E(`You can leave and come back.`,`나갔다가 돌아와도 됩니다.`)]})}),j.jsxs(`li`,{children:[j.jsx(`b`,{children:E(`Unlimited attempts`,`횟수 제한 없음`)}),E(`, with new questions preferred each time`,`, 매번 새로운 문제를 우선 출제`)]}),j.jsx(`li`,{children:E(`“Select all” questions need exactly the right set. Paper and a calculator are welcome.`,`“모두 고르세요” 문제는 정답을 정확히 모두 골라야 합니다. 종이와 계산기를 써도 됩니다.`)})]}),y!==null&&j.jsxs(`p`,{children:[E(`Best score so far`,`지금까지 최고 점수`),`: `,j.jsx(`b`,{children:iy(y)}),E(` in ${v.length} attempt${v.length>1?`s`:``}.`,` (${v.length}회 응시).`),` `,he(t,e)?E(`You have already passed.`,`이미 통과했습니다.`):``]}),fn(t,e)?_?j.jsxs(`div`,{className:`banner`,children:[j.jsxs(`p`,{children:[E(`You have an unfinished attempt`,`끝내지 않은 시험이 있습니다`),`: `,un.get(_.spec)?.title,`.`]}),j.jsx(`button`,{className:`primary`,onClick:()=>r({page:`assess`,id:_.spec}),children:E(`Continue it`,`이어서 하기`)}),` `,j.jsx(`button`,{onClick:s,children:E(`Discard it`,`버리기`)})]}):j.jsx(`button`,{className:`primary`,onClick:i,children:E(`Start`,`시작`)}):j.jsx(`p`,{children:E(`This is still locked.`,`아직 잠겨 있습니다.`)})]})}function cy({moduleId:e}){let t=Tt.find(t=>t.id===e),n=Et[e].filter(e=>e.kind===`numeric`),[r,i]=g.useState(0),[a,o]=g.useState(()=>Date.now()>>>0),[s,c]=g.useState(void 0),[l,u]=g.useState(!1),[d,f]=g.useState({right:0,total:0}),p=g.useMemo(()=>S(rn(n[r%n.length].id),a),[r,a,n.length,e,ne()]),m=()=>{u(!0),f(e=>({right:e.right+Number(w(p,s)),total:e.total+1}))};return j.jsxs(`article`,{children:[j.jsxs(`h1`,{children:[E(`Practice`,`연습`),`: `,t.title]}),j.jsxs(`p`,{children:[E(`Problems with new numbers every time. Nothing here affects your grade.`,`매번 새로운 숫자로 문제가 나옵니다. 성적에는 반영되지 않습니다.`),` `,d.total>0&&j.jsx(`b`,{children:E(`${d.right} of ${d.total} correct so far.`,`지금까지 ${d.total}문제 중 ${d.right}문제 정답.`)})]}),j.jsxs(`form`,{onSubmit:e=>{e.preventDefault(),l?(i(r+1),o(a+1),c(void 0),u(!1)):typeof s==`string`&&s.trim()&&m()},children:[j.jsx(ay,{q:p,res:s,onChange:l?void 0:c,reveal:l},`${r}-${a}`),j.jsx(`div`,{className:`actions`,children:j.jsx(`button`,{className:`primary`,disabled:!l&&!(typeof s==`string`&&s.trim()),children:l?E(`Next problem`,`다음 문제`):E(`Check`,`확인`)})})]})]})}var Q=({label:e,value:t,min:n,max:r,step:i=1,onChange:a,show:o})=>j.jsxs(`label`,{className:`slider`,children:[j.jsx(`span`,{children:e}),j.jsx(`input`,{type:`range`,min:n,max:r,step:i,value:t,"aria-valuetext":o,onChange:e=>a(Number(e.target.value))}),j.jsx(`output`,{children:o??t})]});function $({label:e,value:t,options:n,onChange:r}){return j.jsxs(`div`,{className:`seg`,role:`group`,"aria-label":e,children:[j.jsx(`span`,{className:`seg-label`,children:e}),n.map(([e,n])=>j.jsx(`button`,{type:`button`,"aria-pressed":e===t,onClick:()=>r(e),children:n},String(e)))]})}var ly=({label:e,checked:t,onChange:n,disabled:r})=>j.jsxs(`label`,{className:`check`,children:[j.jsx(`input`,{type:`checkbox`,checked:t,disabled:r,onChange:e=>n(e.target.checked)}),e]}),uy=({title:e,controls:t,children:n,note:r})=>j.jsxs(`section`,{className:`lab`,"aria-label":E(`Interactive lab: ${e}`,`실습: ${e}`),children:[j.jsxs(`header`,{children:[j.jsx(`span`,{className:`lab-tag`,children:E(`Lab`,`실습`)}),j.jsx(`h3`,{children:e})]}),j.jsx(`div`,{className:`lab-controls`,children:t}),j.jsx(`div`,{className:`lab-body`,children:n}),r&&j.jsx(`p`,{className:`lab-note`,"aria-live":`polite`,children:r})]}),dy=({label:e,value:t})=>j.jsxs(`div`,{className:`stat`,children:[j.jsx(`b`,{children:t}),j.jsx(`span`,{children:e})]}),fy=({rows:e,max:t=1,fmt:n=e=>e.toFixed(2)})=>j.jsx(`div`,{className:`bars`,children:e.map((e,r)=>j.jsxs(`div`,{className:e.muted?`bar muted`:`bar`,children:[j.jsx(`span`,{children:e.label}),j.jsx(`div`,{children:j.jsx(`i`,{style:{width:`${Math.min(100,100*e.value/t)}%`}})}),j.jsx(`output`,{children:n(e.value)})]},r))}),py=(e,t=1)=>{let n=Math.min(1,Math.abs(e)/t)*85;return`color-mix(in srgb, var(${e<0?`--s1`:`--s2`}) ${n.toFixed(0)}%, var(--neutral))`};function my(e){let t=[`B`,`KiB`,`MiB`,`GiB`,`TiB`],n=0;for(;e>=1024&&n<t.length-1;)e/=1024,n++;return`${e>=100?e.toFixed(0):+e.toFixed(e>=10?1:2)} ${t[n]}`}var hy=({x:e,y:t,color:n,label:r,r:i=78})=>{let[a,o]=[100+e*i,100-t*i],s=Math.atan2(o-100,a-100),c=Math.min(9,i*.7),l=[2.6,-2.6].map(e=>`${a+c*Math.cos(s+e)},${o+c*Math.sin(s+e)}`),u=Math.max(i,24)+11;return j.jsxs(`g`,{children:[j.jsx(`line`,{x1:100,y1:100,x2:a,y2:o,stroke:n,strokeWidth:2.5}),j.jsx(`polygon`,{points:`${a},${o} ${l.join(` `)}`,fill:n}),j.jsx(`text`,{x:100+u*Math.cos(s),y:100+u*Math.sin(s)+4,textAnchor:Math.cos(s)<-.3?`end`:Math.cos(s)>.3?`start`:`middle`,children:r})]})},gy=[{t:`cat`,deg:20,v:10},{t:`sat`,deg:110,v:4},{t:`mat`,deg:50,v:8},{t:`the`,deg:230,v:0}],_y=12,vy=(e,t=1)=>[t*Math.cos(e*Math.PI/180),t*Math.sin(e*Math.PI/180)];function yy(){let[e,t]=g.useState(80),[n,r]=g.useState(3),[i,a]=g.useState(gy.map(()=>!0)),{weights:o,out:s}=be(vy(e,n),gy.map(e=>vy(e.deg)),gy.map(e=>[e.v]),i);return j.jsxs(uy,{title:E(`Turn the query`,`Query 돌려 보기`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:E(`Query direction`,`Query 방향`),value:e,min:0,max:359,onChange:t,show:`${e}°`}),j.jsx(Q,{label:E(`Query length`,`Query 길이`),value:n,min:.5,max:_y,step:.5,onChange:r}),gy.map((e,t)=>j.jsx(ly,{label:e.t,checked:i[t],onChange:e=>{let n=i.map((n,r)=>r===t?e:n);n.some(Boolean)&&a(n)}},e.t))]}),note:E(`Output = weighted average of the values = ${s[0].toFixed(2)}. At least one token stays visible. The query arrow has its own scale: it reaches the circle at length ${_y}. Every key has length 1.`,`출력 = value의 가중 평균 = ${s[0].toFixed(2)}. Token은 적어도 하나는 켜져 있어야 합니다. Query 화살표는 눈금이 따로 있어서 길이 ${_y}에서 원에 닿습니다. Key의 길이는 모두 1입니다.`),children:[j.jsxs(`svg`,{viewBox:`-20 -5 240 210`,role:`img`,"aria-label":E(`Query and key vectors`,`Query와 key 벡터`),children:[j.jsx(`circle`,{cx:100,cy:100,r:78,className:`guide`}),j.jsx(`line`,{x1:100,y1:100,x2:100+78*vy(e)[0],y2:100-78*vy(e)[1],className:`aim`}),gy.map((e,t)=>i[t]&&j.jsx(hy,{x:vy(e.deg)[0],y:vy(e.deg)[1],color:`var(--s1)`,label:e.t},e.t)),j.jsx(hy,{x:vy(e)[0],y:vy(e)[1],color:`var(--s2)`,label:`query`,r:78*n/_y})]}),j.jsxs(`div`,{children:[j.jsx(`h4`,{children:`Attention weights`}),j.jsx(fy,{rows:gy.map((e,t)=>({label:`${e.t} (v = ${e.v})`,value:o[t],muted:!i[t]}))})]})]})}var by={words:[`cat`,`sat`,`mat`],q:[1,0,1,2],K:[[1,1,1,1],[0,1,2,0],[2,0,0,-1]],V:[[10,0],[0,10],[5,5]]},xy=e=>String(e).replace(`-`,`−`);function Sy(){let[e,t]=g.useState(0),{words:n,q:r,K:i,V:a}=by,o=e+1,s=n[e],c=i.map(e=>_e(r,e)),l=Math.sqrt(r.length),u=c.map(e=>e/l),d=u.map(Math.exp),f=d.reduce((e,t)=>e+t,0),{weights:p,out:m}=be(r,i,a),h=(t,r)=>j.jsxs(`tr`,{className:t===e?`sel`:``,children:[j.jsxs(`th`,{children:[t+1,` `,n[t]]}),r]},t),_=(e,t)=>e.map((e,n)=>j.jsx(`td`,{className:`cell ${t}`,children:xy(e)},t+n));return j.jsxs(uy,{title:E(`The equation as a picture`,`그림으로 보는 수식`),controls:j.jsx($,{label:E(`Follow token i =`,`따라갈 token i =`),value:e,options:n.map((e,t)=>[t,`${t+1}. ${e}`]),onChange:t}),note:E(`Row i belongs to token i in all three steps. Real models do the same with hundreds of columns.`,`세 단계 모두에서 i번째 행은 token i의 것입니다. 실제 모델은 열이 수백 개일 뿐 계산은 같습니다.`),children:[j.jsxs(`div`,{className:`step`,children:[j.jsxs(`table`,{className:`mx`,children:[j.jsx(`thead`,{children:j.jsxs(`tr`,{children:[j.jsx(`th`,{}),j.jsx(`th`,{colSpan:4,children:E(`query q: 1 row × 4`,`query q: 1행 × 4열`)})]})}),j.jsx(`tbody`,{children:j.jsxs(`tr`,{children:[j.jsx(`th`,{children:`q`}),_(r,`q`)]})}),j.jsx(`thead`,{children:j.jsxs(`tr`,{children:[j.jsx(`th`,{}),j.jsx(`th`,{colSpan:4,children:E(`keys K: 3 rows × 4`,`keys K: 3행 × 4열`)}),j.jsx(`th`,{children:`q · kᵢ`}),j.jsx(`th`,{children:`÷ √4 = sᵢ`})]})}),j.jsx(`tbody`,{children:i.map((e,t)=>h(t,j.jsxs(j.Fragment,{children:[_(e,`k`),j.jsx(`td`,{children:xy(c[t])}),j.jsx(`td`,{className:`cell`,children:xy(u[t])})]})))})]}),j.jsxs(`div`,{className:`sums`,children:[j.jsx(`h4`,{children:E(`1. Score: how well does the query match this key?`,`1. Score: query가 이 key와 얼마나 잘 맞을까요?`)}),j.jsx(`p`,{children:E(`Multiply each query number by the key number in the same column. Add the results, then divide by √4 = 2.`,`Query의 각 숫자를 같은 열에 있는 key의 숫자와 곱합니다. 결과를 모두 더한 뒤 √4 = 2로 나눕니다.`)}),j.jsx(ny,{text:`$$
+\\begin{aligned} s_${o} &= \\frac{${r.map((t,n)=>`${t} \\cdot ${(e=>e<0?`(${e})`:e)(i[e][n])}`).join(` + `)}}{\\sqrt{4}} \\\\ &= \\frac{${c[e]}}{2} = ${u[e]} \\end{aligned}
+$$`})]})]}),j.jsxs(`div`,{className:`step`,children:[j.jsxs(`table`,{className:`mx`,children:[j.jsx(`thead`,{children:j.jsxs(`tr`,{children:[j.jsx(`th`,{}),j.jsx(`th`,{children:`sᵢ`}),j.jsxs(`th`,{children:[`e`,j.jsx(`sup`,{children:`sᵢ`})]}),j.jsx(`th`,{children:E(`weight aᵢ`,`weight aᵢ`)})]})}),j.jsxs(`tbody`,{children:[u.map((e,t)=>h(t,j.jsxs(j.Fragment,{children:[j.jsx(`td`,{className:`cell`,children:xy(e)}),j.jsx(`td`,{children:d[t].toFixed(2)}),j.jsxs(`td`,{className:`cell share`,children:[j.jsx(`i`,{style:{width:`${100*p[t]}%`}}),j.jsx(`span`,{children:p[t].toFixed(3)})]})]}))),j.jsxs(`tr`,{className:`total`,children:[j.jsx(`th`,{children:E(`sum`,`합`)}),j.jsx(`td`,{}),j.jsx(`td`,{children:f.toFixed(2)}),j.jsx(`td`,{children:`1.000`})]})]})]}),j.jsxs(`div`,{className:`sums`,children:[j.jsx(`h4`,{children:E(`2. Normalize: what share does this token get?`,`2. 정규화: 이 token의 몫은 얼마일까요?`)}),j.jsx(`p`,{children:E(`e to the power s makes every score positive. Dividing by the sum turns them into shares. “${s}” gets ${(100*p[e]).toFixed(1)}% of the attention.`,`e의 s제곱은 모든 score를 양수로 만듭니다. 합으로 나누면 각자의 몫이 됩니다. “${s}”의 몫은 전체 attention의 ${(100*p[e]).toFixed(1)}%입니다.`)}),j.jsx(ny,{text:`$$
+a_${o} = \\frac{e^{${u[e]}}}{e^{${u[0]}} + e^{${u[1]}} + e^{${u[2]}}} = \\frac{${d[e].toFixed(2)}}{${f.toFixed(2)}} = ${p[e].toFixed(3)}
+$$`})]})]}),j.jsxs(`div`,{className:`step`,children:[j.jsxs(`table`,{className:`mx`,children:[j.jsx(`thead`,{children:j.jsxs(`tr`,{children:[j.jsx(`th`,{}),j.jsx(`th`,{children:`aᵢ`}),j.jsx(`th`,{colSpan:2,children:E(`values V: 3 × 2`,`values V: 3 × 2`)}),j.jsx(`th`,{colSpan:2,children:`aᵢ × vᵢ`})]})}),j.jsxs(`tbody`,{children:[a.map((e,t)=>h(t,j.jsxs(j.Fragment,{children:[j.jsx(`td`,{className:`cell`,children:p[t].toFixed(3)}),_(e,`v`),e.map((e,n)=>j.jsx(`td`,{children:(p[t]*e).toFixed(2)},n))]}))),j.jsxs(`tr`,{className:`total`,children:[j.jsx(`th`,{children:`o`}),j.jsx(`td`,{}),j.jsx(`td`,{colSpan:2,children:E(`add the rows`,`행끼리 더하기`)}),_(m.map(e=>e.toFixed(2)),`v`)]})]})]}),j.jsxs(`div`,{className:`sums`,children:[j.jsx(`h4`,{children:E(`3. Blend: take that share of every value`,`3. 섞기: 각 value에서 그 몫만큼 가져오기`)}),j.jsx(`p`,{children:E(`“${s}” adds ${p[e].toFixed(3)} of its value. Adding the three rows gives the output o, which is as long as one value.`,`“${s}”는 자기 value의 ${p[e].toFixed(3)}만큼을 보탭니다. 세 행을 더하면 출력 o가 되고, 길이는 value 하나와 같습니다.`)}),j.jsx(ny,{text:`$$
+\\begin{aligned} o &= ${a.map((e,t)=>`${p[t].toFixed(3)}\\,[${e.join(`,\\ `)}]`).join(` + `)} \\\\ &= [${m.map(e=>e.toFixed(2)).join(`,\\ `)}] \\end{aligned}
+$$`})]})]})]})}var Cy=[1.3,-.4,.7,-1.1,.2,1,-.8,-.1];function wy(){let[e,t]=g.useState(2),[n,r]=g.useState(!1),i=2**e,a=ve(Cy.map(e=>e*(n?1:Math.sqrt(i))));return j.jsxs(uy,{title:E(`What width does to softmax`,`Width가 softmax에 미치는 영향`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:`Dimension d_k`,value:e,min:2,max:9,onChange:t,show:String(i)}),j.jsx(ly,{label:E(`Divide scores by √d_k`,`Score를 √d_k로 나누기`),checked:n,onChange:r})]}),note:E(`Eight fixed example scores, enlarged by √d_k as random dot products would be. The largest gradient possible is 0.25.`,`고정된 예시 score 8개를 무작위 dot product처럼 √d_k배로 키웠습니다. 가능한 가장 큰 gradient는 0.25입니다.`),children:[j.jsx(fy,{rows:a.map((e,t)=>({label:`token ${t+1}`,value:e}))}),j.jsxs(`div`,{className:`stats`,children:[j.jsx(dy,{label:E(`typical score size`,`일반적인 score 크기`),value:(n?1:Math.sqrt(i)).toFixed(1)}),j.jsx(dy,{label:E(`largest weight`,`가장 큰 weight`),value:Math.max(...a).toFixed(3)}),j.jsx(dy,{label:E(`entropy (max 3 bits)`,`entropy (최대 3 bits)`),value:`${ye(a).toFixed(2)} bits`}),j.jsx(dy,{label:E(`largest gradient a(1 − a)`,`가장 큰 gradient a(1 − a)`),value:Math.max(...a.map(e=>e*(1-e))).toFixed(4)})]})]})}function Ty(){let[e,t]=g.useState(2),[n,r]=g.useState(16),[i,a]=g.useState(512),[o,s]=g.useState(8),c=i/o,l=[[`x`,[e,n,i]],[E(`q, k, v after splitting heads`,`head로 나눈 뒤의 q, k, v`),[e,o,n,c]],[`scores = q kᵀ / √d_head`,[e,o,n,n]],[E(`weights (softmax over the last axis)`,`weights (마지막 축에 softmax)`),[e,o,n,n]],[`weights · v`,[e,o,n,c]],[E(`heads joined, after W_O`,`head를 합치고 W_O를 곱한 뒤`),[e,n,i]]];return j.jsx(uy,{title:E(`Shape tracker`,`Shape 추적기`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:`Batch B`,value:e,min:1,max:16,onChange:t}),j.jsx(Q,{label:`Tokens T`,value:n,min:2,max:2048,onChange:r}),j.jsx($,{label:`Width d`,value:i,options:[[256,`256`],[512,`512`],[1024,`1024`]],onChange:a}),j.jsx($,{label:`Heads h`,value:o,options:[[1,`1`],[4,`4`],[8,`8`],[16,`16`]],onChange:s})]}),note:E(`Head size d / h = ${c}. Changing T changes the scores, but never the ${(4*i*i).toLocaleString(`en-US`)} parameters. With h = 1 you get the single-head version from this lesson.`,`Head 크기 d / h = ${c}. T를 바꾸면 score는 달라지지만 parameter ${(4*i*i).toLocaleString(`en-US`)}개는 그대로입니다. h = 1이면 이 레슨의 single-head 버전이 됩니다.`),children:j.jsxs(`table`,{children:[j.jsx(`thead`,{children:j.jsxs(`tr`,{children:[j.jsx(`th`,{children:E(`Tensor`,`Tensor`)}),j.jsx(`th`,{children:E(`Shape`,`Shape`)}),j.jsx(`th`,{children:E(`Numbers`,`숫자 개수`)})]})}),j.jsx(`tbody`,{children:l.map(([e,t])=>j.jsxs(`tr`,{children:[j.jsx(`td`,{children:e}),j.jsx(`td`,{children:j.jsxs(`code`,{children:[`(`,t.join(`, `),`)`]})}),j.jsx(`td`,{children:t.reduce((e,t)=>e*t,1).toLocaleString(`en-US`)})]},e))})]})})}var Ey=[`the`,`bank`,`of`,`the`,`river`],e2=[`la`,`rive`,`du`,`fleuve`];function t2(){let[e,t]=g.useState(`causal`),[n,r]=g.useState(2),i=e===`cross`?e2:Ey,a=Math.min(n,i.length-1),o=(t,n)=>e!==`causal`||n<=t,s=Ey.filter((e,t)=>o(a,t));return j.jsx(uy,{title:E(`Who can see whom`,`누가 누구를 볼 수 있을까`),controls:j.jsx($,{label:E(`Attention type`,`Attention 종류`),value:e,options:[[`causal`,`Causal`],[`bi`,`Bidirectional`],[`cross`,`Cross`]],onChange:t}),note:E(`Output ${a+1} (“${i[a]}”) can read ${s.length} of ${Ey.length} ${e===`cross`?`source `:``}tokens: ${s.join(`, `)}.`,`출력 ${a+1}(“${i[a]}”)은 ${e===`cross`?`source `:``}token ${Ey.length}개 중 ${s.length}개를 읽을 수 있습니다: ${s.join(`, `)}.`),children:j.jsxs(`table`,{className:`grid`,children:[j.jsx(`thead`,{children:j.jsxs(`tr`,{children:[j.jsx(`th`,{children:e===`cross`?E(`target ↓  source →`,`target ↓  source →`):E(`reads from →`,`읽는 대상 →`)}),Ey.map((e,t)=>j.jsx(`th`,{children:e},t))]})}),j.jsx(`tbody`,{children:i.map((e,t)=>j.jsxs(`tr`,{className:t===a?`sel`:``,children:[j.jsx(`th`,{children:j.jsxs(`button`,{type:`button`,"aria-pressed":t===a,onClick:()=>r(t),children:[t+1,`. `,e]})}),Ey.map((e,n)=>j.jsx(`td`,{className:o(t,n)?`yes`:`no`,children:o(t,n)?`●`:`−∞`},n))]},t))})]})})}function n2(){let[e,t]=g.useState(1),[n,r]=g.useState(!0),[i,a]=g.useState(32),o=`The cat sat on the mat and then it fell fast asleep`.split(` `),s=n?e:e*(e+1)/2;return j.jsxs(uy,{title:E(`Generate with and without a cache`,`Cache를 쓸 때와 안 쓸 때의 생성`),controls:j.jsxs(j.Fragment,{children:[j.jsx(ly,{label:E(`Use a KV cache`,`KV cache 사용`),checked:n,onChange:r}),j.jsx(`button`,{type:`button`,disabled:e>=o.length,onClick:()=>t(e+1),children:E(`Generate next token`,`다음 token 생성`)}),j.jsx(`button`,{type:`button`,onClick:()=>t(1),children:E(`Reset`,`초기화`)}),j.jsx($,{label:`KV heads`,value:i,options:[[32,`32 (MHA)`],[8,`8 (GQA)`],[1,`1 (MQA)`]],onChange:a})]}),note:E(`Memory is for a model with 32 layers, 32 query heads of size 128 and 16-bit values.`,`메모리는 layer 32개, 크기 128인 query head 32개, 16-bit 값을 쓰는 모델 기준입니다.`),children:[j.jsx(`div`,{className:`tokens`,children:o.slice(0,e).map((t,r)=>{let i=!n||r===e-1;return j.jsxs(`span`,{className:i?`fresh`:`cached`,children:[t,j.jsx(`small`,{children:i?E(`computed`,`계산`):E(`cached`,`cache됨`)})]},r)})}),j.jsxs(`div`,{className:`stats`,children:[j.jsx(dy,{label:E(`tokens computed in this step`,`이번 step에서 계산한 token`),value:String(n?1:e)}),j.jsx(dy,{label:E(`tokens computed so far`,`지금까지 계산한 token`),value:String(s)}),j.jsx(dy,{label:E(`cache per token`,`token당 cache`),value:n?my(rt(32,i,128,1)):E(`none`,`없음`)}),j.jsx(dy,{label:E(`cache at 8,192 tokens`,`token 8,192개일 때 cache`),value:n?my(rt(32,i,128,8192)):E(`none`,`없음`)})]})]})}var r2=9;function i2(){let[e,t]=g.useState(`one`),[n,r]=g.useState(0),i=e===`one`?1+n:2**n,a=e=>Math.min(8,e+i),o=e=>30+e*65,s=a(0)===8;return j.jsx(uy,{title:E(`Follow the chain`,`연결 따라가기`),controls:j.jsxs(j.Fragment,{children:[j.jsx($,{label:E(`Each loop`,`각 loop`),value:e,options:[[`one`,E(`Adds one hop`,`한 hop씩 추가`)],[`double`,E(`Doubles the reach`,`도달 범위 두 배`)]],onChange:e=>{t(e),r(0)}}),j.jsx(`button`,{type:`button`,className:`primary`,disabled:s,onClick:()=>r(n+1),children:E(`Run one loop`,`Loop 한 번 실행`)}),j.jsx(`button`,{type:`button`,onClick:()=>r(0),children:E(`Reset`,`초기화`)})]}),note:s?E(`A knows its final destination after ${n} loops.`,`A는 loop ${n}번 만에 최종 목적지를 알아냈습니다.`):E(`Every letter points to its right neighbour. A currently knows where it is after ${i} hop${i>1?`s`:``}.`,`모든 글자는 오른쪽 이웃을 가리킵니다. A는 현재 ${i} hop 뒤의 위치를 알고 있습니다.`),children:j.jsxs(`div`,{className:`wide`,children:[j.jsxs(`svg`,{viewBox:`0 0 590 150`,role:`img`,"aria-label":E(`Chain of nodes with the current reach of each`,`노드 사슬과 각 노드의 현재 도달 범위`),children:[Array.from({length:r2},(e,t)=>t<8&&t!==a(t)&&j.jsx(`path`,{d:`M${o(t)},95 Q${(o(t)+o(a(t)))/2},${95-14*(a(t)-t)-12} ${o(a(t))},95`,className:t===0?`arc main`:`arc`},t)),Array.from({length:r2},(e,t)=>j.jsxs(`g`,{children:[j.jsx(`circle`,{cx:o(t),cy:110,r:16,className:t===0||t===a(0)?`node on`:`node`}),j.jsx(`text`,{x:o(t),y:115,textAnchor:`middle`,children:`ABCDEFGHI`[t]}),j.jsxs(`text`,{x:o(t),y:143,textAnchor:`middle`,className:`small`,children:[`→ `,`ABCDEFGHI`[a(t)]]})]},t))]}),j.jsxs(`div`,{className:`stats`,children:[j.jsx(dy,{label:E(`loops run`,`실행한 loop`),value:String(n)}),j.jsx(dy,{label:E(`hops covered`,`지나온 hop`),value:String(Math.min(i,8))}),j.jsx(dy,{label:E(`hops needed`,`필요한 hop`),value:`8`})]})]})})}function a2(){let[e,t]=g.useState(.7),[n,r]=g.useState(2),[i,a]=g.useState(!0),o=t=>{let r=[t];for(let a=0;a<24;a++)r.push(t=e*t+(i?n:0));return r},[s,c]=[o(8),o(-6)],l=i?n/(1-e):0,u=e<.9999,d=u&&[12,24,36,72].find(e=>e>=Math.abs(l)-1e-6)||12,f=Math.max(Math.abs(s[24]-l),Math.abs(c[24]-l))>.1?E(` Getting there takes more than 24 loops.`,` 도달하려면 loop가 24번 넘게 필요합니다.`):``,p=e=>90-Math.max(-d*3,Math.min(d*3,e))*80/d,m=e=>e.map((e,t)=>`${t*24},${p(e)}`).join(` `);return j.jsx(uy,{title:E(`Loop a simple function: h ← g·h + e`,`간단한 함수 반복하기: h ← g·h + e`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:`Gain g`,value:e,min:0,max:1.2,step:.05,onChange:t}),j.jsx(Q,{label:E(`Input e`,`입력 e`),value:n,min:-3,max:3,step:.5,onChange:r}),j.jsx(ly,{label:E(`Re-inject the input at every loop`,`매 loop마다 입력 다시 넣기`),checked:i,onChange:a})]}),note:u?i?E(`Both starts meet at e / (1 − g) = ${l.toFixed(2)}, which depends on the input.${f}`,`두 시작점 모두 e / (1 − g) = ${l.toFixed(2)}에서 만나며, 이 값은 입력에 따라 달라집니다.${f}`):E(`Both starts meet at 0. The input has no influence on the result.${f}`,`두 시작점 모두 0에서 만납니다. 입력은 결과에 영향을 주지 않습니다.${f}`):e>1.0001?E(`Gain above 1: the state runs away, whatever the input.`,`Gain이 1보다 큼: 입력과 상관없이 state가 발산합니다.`):E(`Gain exactly 1: the starting point is never forgotten.`,`Gain이 정확히 1: 시작점을 영원히 잊지 않습니다.`),children:j.jsxs(`div`,{className:`wide`,children:[j.jsxs(`svg`,{viewBox:`-36 0 660 196`,role:`img`,"aria-label":E(`State value over loops from two starting points`,`두 시작점에서 loop에 따른 state 값`),children:[j.jsx(`defs`,{children:j.jsx(`clipPath`,{id:`fp`,children:j.jsx(`rect`,{x:0,y:4,width:582,height:172})})}),j.jsx(`line`,{x1:0,x2:576,y1:90,y2:90,className:`axis`}),j.jsx(`text`,{x:-6,y:14,textAnchor:`end`,children:d}),j.jsx(`text`,{x:-6,y:94,textAnchor:`end`,children:`0`}),j.jsxs(`text`,{x:-6,y:174,textAnchor:`end`,children:[`−`,d]}),j.jsxs(`g`,{clipPath:`url(#fp)`,children:[u&&j.jsx(`line`,{x1:0,x2:576,y1:p(l),y2:p(l),className:`target`}),j.jsx(`polyline`,{points:m(s),className:`line s1`}),j.jsx(`polyline`,{points:m(c),className:`line s2`})]}),j.jsx(`text`,{x:0,y:193,children:`loop 0`}),j.jsx(`text`,{x:576,y:193,textAnchor:`end`,children:`loop 24`})]}),j.jsxs(`p`,{className:`legend`,children:[j.jsx(`i`,{style:{background:`var(--s1)`}}),E(`starts at 8, ends at ${s[24].toFixed(2)}`,`8에서 시작, ${s[24].toFixed(2)}에서 끝`),` `,j.jsx(`i`,{style:{background:`var(--s2)`}}),E(`starts at −6, ends at ${c[24].toFixed(2)}`,`−6에서 시작, ${c[24].toFixed(2)}에서 끝`)]})]})})}var o2={orth:{A:[1,0,0],B:[0,1,0],C:[0,0,1]},over:{A:[1,0,0],B:[.6,.8,0],C:[.6,0,.8]}},s2=[`A`,`B`,`C`],c2={basic:`Additive memory: S ← S + v kᵀ`,gated:`Memory with decay: S ← α S + v kᵀ`,delta:`Delta rule: S ← S(I − β k kᵀ) + β v kᵀ`,full:`Gated DeltaNet: S ← α S(I − β k kᵀ) + β v kᵀ`},l2=e=>String(+e.toFixed(2)).replace(`-`,`−`);function u2({mode:e}){let[t,n]=g.useState(`orth`),[r,i]=g.useState(`A`),[a,o]=g.useState(3),[s,c]=g.useState(e===`gated`?.8:1),[l,u]=g.useState(1),[d,f]=g.useState(!0),[p,m]=g.useState(we(1,3)),[h,_]=g.useState({}),[v,y]=g.useState([]),b=e===`gated`||e===`full`,x=e===`delta`||e===`full`,S=()=>{m(we(1,3)),_({}),y([])};return j.jsxs(uy,{title:c2[e],controls:j.jsxs(j.Fragment,{children:[j.jsx($,{label:`Keys`,value:t,options:[[`orth`,`Orthogonal`],[`over`,`Overlapping`]],onChange:e=>{n(e),S()}}),j.jsx($,{label:E(`Write under key`,`Write에 쓸 key`),value:r,options:s2.map(e=>[e,e]),onChange:i}),j.jsx(Q,{label:`Value v`,value:a,min:0,max:10,onChange:o}),b&&j.jsx(Q,{label:E(`Gate α (keep)`,`Gate α (유지)`),value:s,min:0,max:1,step:.05,onChange:c}),x&&j.jsx(Q,{label:E(`Write strength β`,`Write 강도 β`),value:l,min:0,max:1,step:.05,onChange:u}),e===`full`&&j.jsx(ly,{label:E(`Erase term (off = Mamba2-like)`,`Erase 항 (끄면 Mamba2와 비슷)`),checked:d,onChange:f}),j.jsxs(`button`,{type:`button`,className:`primary`,onClick:()=>{m(Se(p,o2[t][r],[a],{alpha:b?s:1,beta:x?l:1,erase:x&&d})),_({...h,[r]:a}),y([...v,`${r}=${a}${b?` α${s}`:``}${x?` β${l}`:``}`].slice(-8))},children:[`Write `,r,` = `,a]}),j.jsx(`button`,{type:`button`,onClick:S,children:E(`Reset`,`초기화`)})]}),note:v.length?E(`Writes, oldest first: ${v.join(` · `)}. New settings apply at the next write.`,`Write 기록(오래된 순): ${v.join(` · `)}. 바꾼 설정은 다음 write부터 적용됩니다.`):E(`Memory is empty. Choose a key and a value, then write.`,`Memory가 비어 있습니다. Key와 value를 고른 뒤 write하세요.`),children:[j.jsxs(`div`,{children:[j.jsx(`h4`,{children:E(`State S (one output, three key dimensions)`,`State S (출력 1개, key 차원 3개)`)}),j.jsx(`div`,{className:`cells`,children:p[0].map((e,t)=>j.jsx(`span`,{children:l2(e)},t))}),j.jsx(`p`,{className:`small`,children:s2.map(e=>`${e} = (${o2[t][e].join(`, `)})`).join(`   `)})]}),j.jsxs(`table`,{children:[j.jsx(`thead`,{children:j.jsxs(`tr`,{children:[j.jsx(`th`,{children:E(`Read with key`,`Read에 쓴 key`)}),j.jsx(`th`,{children:E(`Last written`,`마지막 write`)}),j.jsx(`th`,{children:E(`Memory returns`,`memory 출력`)}),j.jsx(`th`,{children:E(`Error`,`오차`)})]})}),j.jsx(`tbody`,{children:s2.map(e=>{let n=Ce(p,o2[t][e])[0],r=h[e],i=r===void 0?null:n-r;return j.jsxs(`tr`,{children:[j.jsx(`td`,{children:e}),j.jsx(`td`,{children:r??E(`nothing`,`없음`)}),j.jsx(`td`,{children:l2(n)}),j.jsx(`td`,{children:i===null?``:Math.abs(i)<.005?E(`✓ exact`,`✓ 정확`):(i>0?`+`:``)+l2(i)})]},e)})})]})]})}var d2=(()=>{let e=y(7);return Array.from({length:80},()=>Math.sqrt(-2*Math.log(e.next()+1e-9))*Math.cos(2*Math.PI*e.next())*.4)})();function f2(){let[e,t]=g.useState(4),[n,r]=g.useState(!0),[i,a]=g.useState(`bell`),[o,s]=g.useState(!1),[c,l]=g.useState(!1),u=g.useMemo(()=>d2.map(e=>i===`one`?Math.abs(e):e),[i]),d=o?[...u,5]:u,f=Te(c?u:d,e,n),p=d.map(e=>tt(e,f)),m=e=>300+e*(o?55:170),h=(f.qmin-f.zero)*f.scale,_=f.qmax-f.qmin+1,v=new Set(d.map(e=>Ee(e,f))).size;return j.jsx(uy,{title:E(`Snap to the grid`,`Grid에 맞추기`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:`Bits`,value:e,min:2,max:8,onChange:t}),j.jsx($,{label:`Grid`,value:n?`s`:`a`,options:[[`s`,E(`Symmetric`,`Symmetric`)],[`a`,`Affine`]],onChange:e=>r(e===`s`)}),j.jsx($,{label:E(`Data`,`데이터`),value:i,options:[[`bell`,E(`Bell-shaped`,`종 모양`)],[`one`,E(`One-sided`,`한쪽 치우침`)]],onChange:a}),j.jsx(ly,{label:E(`Add an outlier at 5`,`5에 outlier 추가`),checked:o,onChange:s}),j.jsx(ly,{label:E(`Clip range to the other values`,`나머지 값에 맞춰 범위 clipping`),checked:c,onChange:l,disabled:!o})]}),note:E(`80 simulated values. Each dot in the upper row moves to the nearest grid line, shown in the lower row.`,`시뮬레이션한 값 80개입니다. 윗줄의 점은 가장 가까운 grid 선으로 옮겨지고, 그 결과가 아랫줄에 나옵니다.`),children:j.jsxs(`div`,{className:`wide`,children:[j.jsxs(`svg`,{viewBox:`0 0 600 120`,role:`img`,"aria-label":E(`Values before and after quantization`,`quantization 전후의 값`),children:[_<=64&&Array.from({length:_},(e,t)=>j.jsx(`line`,{x1:m(h+t*f.scale),x2:m(h+t*f.scale),y1:18,y2:100,className:`gridline`},t)),d.map((e,t)=>j.jsxs(`g`,{children:[j.jsx(`line`,{x1:m(e),x2:m(p[t]),y1:36,y2:82,className:`move`}),j.jsx(`circle`,{cx:m(e),cy:36,r:4,className:`dot s1`,children:j.jsx(`title`,{children:e.toFixed(3)})}),j.jsx(`circle`,{cx:m(p[t]),cy:82,r:4,className:`dot s2`,children:j.jsx(`title`,{children:p[t].toFixed(3)})})]},t)),j.jsx(`text`,{x:4,y:14,children:E(`original`,`원본`)}),j.jsxs(`text`,{x:4,y:114,children:[`quantized`,_>64?E(` (grid too fine to draw)`,` (grid가 너무 촘촘해 그리지 않음)`):``]})]}),j.jsxs(`div`,{className:`stats`,children:[j.jsx(dy,{label:`step size s`,value:f.scale.toPrecision(3)}),j.jsx(dy,{label:E(`levels in use`,`사용 중인 level`),value:`${v} / ${_}`}),j.jsx(dy,{label:E(`mean squared error, ordinary values`,`일반 값의 mean squared error`),value:nt(u,u.map(e=>tt(e,f))).toExponential(1)}),j.jsx(dy,{label:E(`error on the outlier`,`outlier의 오차`),value:o?Math.abs(5-tt(5,f)).toFixed(2):E(`none`,`없음`)})]})]})})}var p2=[[.9,-1.27,.4,-.7,1.1,.2],[.05,-.08,.02,.07,-.03,.06],[.3,.12,-.25,.28,-.1,.18],[.011,-.006,.009,-.012,.004,.01]];function m2(){let[e,t]=g.useState(`tensor`),[n,r]=g.useState(4),i=Te(p2.flat(),n,!0);return j.jsx(uy,{title:E(`One scale, or one per row?`,`Scale 하나로, 아니면 행마다 하나씩?`),controls:j.jsxs(j.Fragment,{children:[j.jsx($,{label:`Scales`,value:e,options:[[`tensor`,`Per-tensor (1)`],[`row`,`Per-row (4)`]],onChange:t}),j.jsx(Q,{label:`Bits`,value:n,min:3,max:8,onChange:r})]}),note:E(`Each cell shows the stored integer, with the original weight below it. Relative error 100% means that the whole row was rounded to zero.`,`각 칸에는 저장된 정수가, 그 아래에는 원래 weight가 나옵니다. 상대 오차 100%는 행 전체가 0으로 반올림되었다는 뜻입니다.`),children:j.jsx(`table`,{className:`grid`,children:j.jsx(`tbody`,{children:p2.map((t,r)=>{let a=e===`tensor`?i:Te(t,n,!0),o=Math.sqrt(nt(t,t.map(e=>tt(e,a)))/nt(t,t.map(()=>0)));return j.jsxs(`tr`,{children:[j.jsxs(`th`,{children:[E(`row`,`행`),` `,r+1]}),t.map((e,t)=>{let n=Ee(e,a);return j.jsxs(`td`,{className:n===0?`no`:`yes`,children:[j.jsx(`b`,{children:n===0?0:n}),j.jsx(`small`,{children:e})]},t)}),j.jsxs(`td`,{className:`err`,children:[(100*o).toFixed(0),`% `,E(`error`,`오차`)]})]},r)})})})})}var h2=1048576,g2=e=>Math.round(2**e);function _2(){let[e,t]=g.useState(12),[n,r]=g.useState(16),[i,a]=g.useState(1),[o,s]=g.useState(8),[c,l]=g.useState(16),[u,d]=g.useState(15),[f,p]=g.useState(24),m=2**30,h=[{k:E(`Weights`,`Weights`),v:e*1e9*n/8,c:`var(--s1)`},{k:`KV cache`,v:rt(40/i,o,128,g2(u),c/8),c:`var(--s2)`},{k:E(`Linear states`,`Linear state`),v:(40-40/i)*h2,c:`var(--s3)`}],_=h.reduce((e,t)=>e+t.v,0),v=Math.max(_,f*m);return j.jsx(uy,{title:E(`Memory budget`,`메모리 예산`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:`Parameters`,value:e,min:1,max:80,onChange:t,show:E(`${e} billion`,`${e*10}억`)}),j.jsx($,{label:`Weight bits`,value:n,options:[[16,`16`],[8,`8`],[4.5,E(`4 + scales`,`4 + scale`)]],onChange:r}),j.jsx($,{label:E(`Attention layers`,`Attention layer`),value:i,options:[[1,E(`all`,`전체`)],[2,E(`1 in 2`,`2개 중 1개`)],[4,E(`1 in 4`,`4개 중 1개`)]],onChange:a}),j.jsx($,{label:`KV heads`,value:o,options:[[32,`32`],[8,`8`],[2,`2`]],onChange:s}),j.jsx($,{label:`Cache bits`,value:c,options:[[16,`16`],[8,`8`],[4,`4`]],onChange:l}),j.jsx(Q,{label:`Context`,value:u,min:10,max:20,onChange:d,show:`${g2(u).toLocaleString(`en-US`)} tokens`}),j.jsx(Q,{label:E(`Available memory`,`사용 가능한 메모리`),value:f,min:8,max:128,step:8,onChange:p,show:`${f} GiB`})]}),note:_<=f*m?E(`✓ Fits, with ${my(f*m-_)} left for everything else.`,`✓ 들어갑니다. 나머지 용도로 ${my(f*m-_)}가 남습니다.`):E(`✗ Does not fit: ${my(_-f*m)} too much. The largest part is: ${[...h].sort((e,t)=>t.v-e.v)[0].k}.`,`✗ 들어가지 않습니다: ${my(_-f*m)} 초과. 가장 큰 부분: ${[...h].sort((e,t)=>t.v-e.v)[0].k}.`),children:j.jsxs(`div`,{className:`wide`,children:[j.jsxs(`div`,{className:`stack`,children:[h.map(e=>e.v>0&&j.jsx(`i`,{title:`${e.k}: ${my(e.v)}`,style:{width:`${100*e.v/v}%`,background:e.c}},e.k)),j.jsx(`em`,{style:{left:`${100*f*m/v}%`},"aria-hidden":!0})]}),j.jsxs(`div`,{className:`stats`,children:[h.map(e=>j.jsxs(`div`,{className:`stat`,children:[j.jsx(`b`,{children:my(e.v)}),j.jsxs(`span`,{children:[j.jsx(`i`,{className:`key`,style:{background:e.c}}),e.k]})]},e.k)),j.jsx(dy,{label:E(`total`,`합계`),value:my(_)})]}),j.jsx(`p`,{className:`small`,children:E(`40 layers, heads of size 128, one sequence. The vertical line marks the available memory.`,`Layer 40개, head 크기 128, sequence 1개 기준입니다. 세로선은 사용 가능한 메모리입니다.`)})]})})}function v2(){let[e,t]=g.useState(4),[n,r]=g.useState(12),i=rt(1,2,256,1),a=g2(n),o=[{k:E(`All attention`,`전부 attention`),c:`s1`,f:e=>48*i*e},{k:E(`Hybrid, 1 in ${e} attention`,`Hybrid, ${e}개 중 1개 attention`),c:`s2`,f:t=>48/e*i*t+(48-48/e)*h2},{k:E(`All linear`,`전부 linear`),c:`s3`,f:()=>48*h2}],s=e=>(e-4)*560/16,c=e=>190-(Math.log2(e)-20)*180/16;return j.jsx(uy,{title:E(`Memory against context length`,`Context 길이에 따른 메모리`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:`Context`,value:n,min:4,max:20,step:.5,onChange:r,show:`${a.toLocaleString(`en-US`)} tokens`}),j.jsx($,{label:E(`Hybrid ratio`,`Hybrid 비율`),value:e,options:[[2,E(`1 in 2`,`2개 중 1개`)],[4,E(`1 in 4`,`4개 중 1개`)],[8,E(`1 in 8`,`8개 중 1개`)]],onChange:t})]}),note:E(`Both axes are logarithmic. 48 layers, 2 KV heads of size 256 in attention layers, 32 states of 128 × 128 in linear layers, 16-bit values. These follow the Qwen3-Next configuration.`,`두 축 모두 로그 눈금입니다. Layer 48개, attention layer에는 크기 256인 KV head 2개, linear layer에는 128 × 128 state 32개, 16-bit 값을 씁니다. Qwen3-Next 설정을 따랐습니다.`),children:j.jsxs(`div`,{className:`wide`,children:[j.jsxs(`svg`,{viewBox:`-60 0 640 214`,role:`img`,"aria-label":E(`Memory by context length for three designs`,`세 가지 설계의 context 길이별 메모리`),children:[[20,25,30,35].map(e=>j.jsxs(`g`,{children:[j.jsx(`line`,{x1:0,x2:560,y1:c(2**e),y2:c(2**e),className:`axis`}),j.jsx(`text`,{x:-6,y:c(2**e)+4,textAnchor:`end`,children:my(2**e)})]},e)),o.map(e=>j.jsx(`polyline`,{className:`line ${e.c}`,points:Array.from({length:65},(t,n)=>{let r=4+n/4;return`${s(r)},${c(e.f(2**r))}`}).join(` `)},e.c)),j.jsx(`line`,{x1:s(n),x2:s(n),y1:4,y2:190,className:`target`}),o.map(e=>j.jsx(`circle`,{className:`dot ${e.c}`,cx:s(n),cy:c(e.f(a)),r:5},e.c)),j.jsx(`text`,{x:0,y:210,children:`16 tokens`}),j.jsx(`text`,{x:560,y:210,textAnchor:`end`,children:`1,048,576 tokens`})]}),j.jsx(`div`,{className:`stats`,children:o.map(e=>j.jsxs(`div`,{className:`stat`,children:[j.jsx(`b`,{children:my(e.f(a))}),j.jsxs(`span`,{children:[j.jsx(`i`,{className:`key`,style:{background:`var(--${e.c})`}}),e.k]})]},e.c))})]})})}function y2(){let[e,t]=g.useState(2),[n,r]=g.useState(5),[i,a]=g.useState(20),o=e*i*Math.PI/180,s=n*i*Math.PI/180;return j.jsxs(uy,{title:E(`Position as an angle`,`각도로 나타낸 position`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:E(`Query position m`,`Query position m`),value:e,min:0,max:40,onChange:t}),j.jsx(Q,{label:E(`Key position n`,`Key position n`),value:n,min:0,max:40,onChange:r}),j.jsx(Q,{label:E(`θ per position`,`Position당 θ`),value:i,min:1,max:90,onChange:a,show:`${i}°`}),j.jsx(`button`,{type:`button`,disabled:Math.max(e,n)>=40,onClick:()=>{t(e+1),r(n+1)},children:E(`Shift both by 1`,`둘 다 1씩 이동`)})]}),note:E(`Both vectors start as (1, 0), so the unscaled score is exactly cos((n − m)θ).`,`두 벡터 모두 (1, 0)에서 시작하므로 scaling 전 score는 정확히 cos((n − m)θ)입니다.`),children:[j.jsxs(`svg`,{viewBox:`-20 -5 240 210`,role:`img`,"aria-label":E(`Rotated query and key`,`회전한 query와 key`),children:[j.jsx(`circle`,{cx:100,cy:100,r:78,className:`guide`}),j.jsx(hy,{x:Math.cos(s),y:Math.sin(s),color:`var(--s1)`,label:`key`}),j.jsx(hy,{x:Math.cos(o),y:Math.sin(o),color:`var(--s2)`,label:`query`,r:58})]}),j.jsxs(`div`,{className:`stats`,children:[j.jsx(dy,{label:E(`query angle mθ`,`query 각도 mθ`),value:`${e*i}°`}),j.jsx(dy,{label:E(`key angle nθ`,`key 각도 nθ`),value:`${n*i}°`}),j.jsx(dy,{label:E(`gap (n − m)θ`,`차이 (n − m)θ`),value:`${(n-e)*i}°`}),j.jsx(dy,{label:`score q · k`,value:Math.cos(s-o).toFixed(3)})]})]})}var b2=32,x2=64;function S2(){let[e,t]=g.useState(4),[n,r]=g.useState(8),i=xe(b2,10**e),a=Math.round(2*Math.PI/i[i.length-1]).toLocaleString(`en-US`),o=e=>i.reduce((t,n)=>t+Math.cos(e*n),0)/i.length,s=Array.from({length:x2},(e,t)=>`${t*600/63},${70-60*o(t)}`).join(` `);return j.jsx(uy,{title:E(`Sixteen clocks`,`시계 16개`),controls:j.jsxs(j.Fragment,{children:[j.jsx(Q,{label:`Base`,value:e,min:2,max:7,step:.5,onChange:t,show:Math.round(10**e).toLocaleString(`en-US`)}),j.jsx(Q,{label:E(`Token gap`,`Token 간격`),value:n,min:0,max:63,onChange:r})]}),note:E(`Head size ${b2}, so ${b2/2} pairs. Pair 0 always repeats every 6.3 tokens. The slowest pair here repeats every ${a} tokens.`,`Head 크기가 ${b2}이므로 쌍은 ${b2/2}개입니다. 쌍 0은 항상 6.3 tokens마다 반복됩니다. 여기서 가장 느린 쌍은 ${a} tokens마다 반복됩니다.`),children:j.jsxs(`div`,{className:`wide`,children:[j.jsxs(`h4`,{children:[E(`cos(gap · θᵢ) for each pair`,`각 쌍의 cos(gap · θᵢ)`),` `,j.jsxs(`span`,{className:`legend`,children:[j.jsx(`i`,{style:{background:`var(--s1)`}}),`−1 `,j.jsx(`i`,{style:{background:`var(--neutral)`}}),`0 `,j.jsx(`i`,{style:{background:`var(--s2)`}}),`+1`]})]}),j.jsxs(`svg`,{viewBox:`-52 0 660 180`,role:`img`,"aria-label":E(`Heatmap of cosine by pair and gap`,`쌍과 간격별 cosine heatmap`),children:[i.map((e,t)=>Array.from({length:x2},(n,r)=>j.jsx(`rect`,{x:r*600/x2,y:t*10,width:600/x2,height:9,style:{fill:py(Math.cos(r*e))},children:j.jsx(`title`,{children:`pair ${t}, gap ${r}: ${Math.cos(r*e).toFixed(2)}`})},`${t}-${r}`))),j.jsx(`text`,{x:-4,y:9,textAnchor:`end`,children:E(`pair 0`,`쌍 0`)}),j.jsx(`text`,{x:-4,y:159,textAnchor:`end`,children:E(`pair 15`,`쌍 15`)}),j.jsx(`rect`,{x:n*600/x2,y:0,width:600/x2,height:160,className:`cursor`}),j.jsx(`text`,{x:0,y:174,children:E(`gap 0`,`간격 0`)}),j.jsx(`text`,{x:600,y:174,textAnchor:`end`,children:E(`gap 63`,`간격 63`)})]}),j.jsxs(`h4`,{children:[E(`Average over all pairs: similarity of identical content at this gap`,`모든 쌍의 평균: 이 간격에서 같은 내용의 유사도`),` = `,o(n).toFixed(3)]}),j.jsxs(`svg`,{viewBox:`-52 0 660 140`,role:`img`,"aria-label":E(`Average similarity by gap`,`간격별 평균 유사도`),children:[j.jsx(`line`,{x1:0,x2:600,y1:70,y2:70,className:`axis`}),j.jsx(`text`,{x:-4,y:14,textAnchor:`end`,children:`1`}),j.jsx(`text`,{x:-4,y:74,textAnchor:`end`,children:`0`}),j.jsx(`polyline`,{points:s,className:`line s1`}),j.jsx(`circle`,{cx:n*600/63,cy:70-60*o(n),r:5,className:`dot s1`})]})]})})}var C2={attention:()=>j.jsx(yy,{}),equation:()=>j.jsx(Sy,{}),softmax:()=>j.jsx(wy,{}),shapes:()=>j.jsx(Ty,{}),visibility:()=>j.jsx(t2,{}),kvcache:()=>j.jsx(n2,{}),ropeRotate:()=>j.jsx(y2,{}),ropeFreq:()=>j.jsx(S2,{}),"memory:basic":()=>j.jsx(u2,{mode:`basic`}),"memory:gated":()=>j.jsx(u2,{mode:`gated`}),"memory:delta":()=>j.jsx(u2,{mode:`delta`}),"memory:full":()=>j.jsx(u2,{mode:`full`}),hops:()=>j.jsx(i2,{}),fixedpoint:()=>j.jsx(a2,{}),quant:()=>j.jsx(f2,{}),quantchannel:()=>j.jsx(m2,{}),budget:()=>j.jsx(_2,{}),hybrid:()=>j.jsx(v2,{})},w2=[[`Attention Is All You Need`,`1706.03762`],[`BERT`,`1810.04805`],[`GQA`,`2305.13245`],[`FlashAttention`,`2205.14135`],[`RoFormer (RoPE)`,`2104.09864`],[`Position Interpolation`,`2306.15595`],[`YaRN`,`2309.00071`],[`Transformers are RNNs (linear attention)`,`2006.16236`],[`RetNet`,`2307.08621`],[`Mamba-2`,`2405.21060`],[`Parallelizing Linear Transformers with the Delta Rule`,`2406.06484`],[`Gated Delta Networks`,`2412.06464`],[`Kimi Linear`,`2510.26692`],[`Universal Transformers`,`1807.03819`],[`Huginn: a recurrent depth approach`,`2502.05171`],[`Reasoning with Latent Thoughts`,`2502.17416`],[`Looped Transformers (survey)`,`2611.35712`],[`LLM.int8()`,`2208.07339`],[`SmoothQuant`,`2211.10438`],[`GPTQ`,`2210.17323`],[`AWQ`,`2306.00978`],[`QLoRA (NF4)`,`2305.14314`]],T2=e=>Math.round(e.lessons.reduce((e,t)=>e+t.minutes,0)/60*2)/2;function E2({progress:e,go:t,replace:n}){let[r,i]=g.useState(!1),a=function(e){if(e.active)return{label:`${E(`Continue`,`이어서 하기`)}: ${un.get(e.active.spec)?.title}`,route:{page:`assess`,id:e.active.spec}};for(let t of Tt){if(t.n===5&&!he(e,`midterm`))return{label:E(`Take the midterm`,`중간시험 보기`),route:{page:`assess`,id:`midterm`}};if(he(e,`quiz-${t.id}`))continue;let n=t.lessons.find(t=>!e.lessons[t.id]);return n?{label:`${n.id===`m1-l1`?E(`Start`,`시작`):E(`Continue`,`이어서 하기`)}: ${n.title}`,route:{page:`lesson`,id:n.id}}:{label:E(`Take the module ${t.n} quiz`,`모듈 ${t.n} 퀴즈 풀기`),route:{page:`assess`,id:`quiz-${t.id}`}}}return he(e,`final`)?{label:E(`See your certificate`,`수료증 보기`),route:{page:`certificate`}}:{label:E(`Take the final exam`,`기말시험 보기`),route:{page:`assess`,id:`final`}}}(e),o=[...Tt.map(e=>`quiz-${e.id}`),`midterm`,`final`],s=o.filter(t=>he(e,t)).length,c=(Tt.flatMap(e=>e.lessons).reduce((e,t)=>e+t.minutes,0)+Tt.length*25+sn.minutes+cn.minutes)/60,l=t=>{let n=ge(e,t);return n===null?``:`${Math.floor(n*100+1e-9)}%`},u=(t,n)=>j.jsxs(`li`,{className:`exam`,children:[j.jsxs(`div`,{children:[j.jsx(`b`,{children:un.get(t).title}),j.jsx(`span`,{children:n})]}),j.jsx(`span`,{children:l(t)}),j.jsx(`span`,{children:he(e,t)?j.jsx(`span`,{className:`ok`,children:E(`passed`,`통과`)}):fn(e,t)?E(`open`,`열림`):j.jsx(`span`,{className:`lock`,children:E(`locked`,`잠김`)})})]});return j.jsxs(`article`,{children:[j.jsx(`h1`,{children:E(`From attention to modern hybrid models`,`Attention부터 최신 hybrid 모델까지`)}),j.jsx(`p`,{className:`lead`,children:E(`Eight modules on attention, encoders and decoders, RoPE, Gated DeltaNet, looped transformers and quantization. About ${Math.round(c)} hours, if you do the labs and work the problems on paper.`,`Attention, encoder와 decoder, RoPE, Gated DeltaNet, looped transformer, quantization을 다루는 8개 모듈입니다. 실습을 해 보고 문제를 종이에 직접 풀면 약 ${Math.round(c)}시간이 걸립니다.`)}),j.jsx(`p`,{children:j.jsx(`button`,{className:`primary`,onClick:()=>t(a.route),children:a.label})}),j.jsx(`div`,{className:`meter`,role:`progressbar`,"aria-valuemin":0,"aria-valuemax":o.length,"aria-valuenow":s,"aria-label":E(`Graded work passed`,`통과한 평가`),children:j.jsx(`i`,{style:{width:`${100*s/o.length}%`}})}),j.jsx(`p`,{className:`small`,children:E(`${s} of ${o.length} graded parts passed. To complete the course, score 80% on each quiz and 75% on the midterm and the timed final. Each pass unlocks the next part. If you already know a module, you can go straight to its quiz.`,`평가 ${o.length}개 중 ${s}개를 통과했습니다. 수료하려면 각 퀴즈에서 80%, 중간시험과 시간 제한이 있는 기말시험에서 75% 이상을 받아야 합니다. 하나를 통과하면 다음 단계가 열립니다. 이미 아는 모듈은 바로 퀴즈를 봐도 됩니다.`)}),j.jsxs(`ol`,{className:`modules`,children:[Tt.map(n=>{let r=dn(e,n),i=n.lessons.filter(t=>e.lessons[t.id]).length;return j.jsxs(g.Fragment,{children:[j.jsxs(`li`,{children:[j.jsxs(`div`,{children:[j.jsxs(`button`,{className:`link`,disabled:!r,onClick:()=>t({page:`lesson`,id:(n.lessons.find(t=>!e.lessons[t.id])??n.lessons[0]).id}),children:[n.n,`. `,n.title]}),j.jsx(`span`,{children:n.blurb}),j.jsx(`small`,{children:E(`${i} of ${n.lessons.length} lessons, about ${T2(n)} hours`,`레슨 ${n.lessons.length}개 중 ${i}개 완료, 약 ${T2(n)}시간`)})]}),j.jsx(`span`,{children:l(ln(n).id)}),j.jsx(`span`,{children:he(e,ln(n).id)?j.jsx(`span`,{className:`ok`,children:E(`passed`,`통과`)}):r?E(`open`,`열림`):j.jsx(`span`,{className:`lock`,children:E(`locked`,`잠김`)})})]}),n.n===4&&u(`midterm`,E(`Modules 1 to 4, 45 minutes`,`모듈 1~4, 45분`))]},n.id)}),u(`final`,E(`All modules, 90 minutes`,`전체 모듈, 90분`))]}),j.jsxs(`details`,{children:[j.jsx(`summary`,{children:E(`Sources and further reading`,`출처와 더 읽을거리`)}),j.jsx(`p`,{children:E(`The app works offline, so these are listed with their arXiv numbers. Configuration values for Qwen3-Next come from its public model card.`,`앱이 오프라인에서도 동작하도록 링크 대신 arXiv 번호를 적었습니다. Qwen3-Next의 설정값은 공개 model card에서 가져왔습니다.`)}),j.jsx(`p`,{children:E(`The read-aloud voice (English only) is Heart v2g+ from MesmerTools, based on Paradee by Sahil Mahendrakar and Kokoro by hexgrad, Apache 2.0 licence.`,`읽어 주기 음성(영어 전용)은 MesmerTools의 Heart v2g+이며, Sahil Mahendrakar의 Paradee와 hexgrad의 Kokoro를 바탕으로 합니다(Apache 2.0 라이선스).`)}),j.jsx(`ul`,{children:w2.map(([e,t])=>j.jsxs(`li`,{children:[e,`, arXiv `,t]},t))})]}),j.jsx(e4,{progress:e,replace:n}),j.jsxs(`details`,{children:[j.jsx(`summary`,{children:E(`Reset progress`,`진도 초기화`)}),r?j.jsxs(`p`,{children:[E(`This deletes all scores and completed lessons.`,`모든 점수와 완료한 레슨 기록이 삭제됩니다.`),` `,j.jsx(`button`,{className:`danger`,onClick:()=>{n(ce()),i(!1)},children:E(`Delete everything`,`모두 삭제`)}),` `,j.jsx(`button`,{onClick:()=>i(!1),children:E(`Cancel`,`취소`)})]}):j.jsx(`p`,{children:j.jsx(`button`,{onClick:()=>i(!0),children:E(`Reset…`,`초기화…`)})})]})]})}function e4({progress:e,replace:t}){let[n,r]=g.useState(``),[i,a]=g.useState(``),o=JSON.stringify(e);return j.jsxs(`details`,{children:[j.jsx(`summary`,{children:E(`Back up or move your progress`,`진도 백업 및 옮기기`)}),j.jsx(`p`,{children:E(`Progress is saved automatically, but only on this device and in this browser or app. To back it up or continue elsewhere, copy this text and paste it there.`,`진도는 자동으로 저장되지만 이 기기의 이 브라우저나 앱에만 남습니다. 백업하거나 다른 곳에서 이어서 하려면 이 텍스트를 복사해 그곳에 붙여 넣으세요.`)}),j.jsxs(`label`,{className:`transfer`,children:[E(`Your progress`,`내 진도`),j.jsx(`textarea`,{readOnly:!0,rows:3,value:o,onFocus:e=>e.target.select()})]}),j.jsx(`p`,{children:j.jsx(`button`,{onClick:()=>navigator.clipboard.writeText(o).then(()=>a(E(`Copied. Paste it into the same place on your other device.`,`복사했습니다. 다른 기기의 같은 자리에 붙여 넣으세요.`)),()=>a(E(`Copying was blocked. Select the text in the first box and copy it yourself.`,`복사가 차단되었습니다. 첫 번째 칸의 텍스트를 직접 선택해 복사하세요.`))),children:E(`Copy progress`,`진도 복사`)})}),j.jsxs(`label`,{className:`transfer`,children:[E(`Progress to restore`,`복원할 진도`),j.jsx(`textarea`,{rows:3,value:n,spellCheck:!1,autoCapitalize:`off`,autoCorrect:`off`,onChange:e=>r(e.target.value)})]}),j.jsx(`p`,{children:j.jsx(`button`,{disabled:!n.trim(),onClick:()=>{try{t(pe(n.trim())),r(``),a(E(`Restored. Your scores and lessons are now the ones you pasted.`,`복원했습니다. 이제 붙여 넣은 점수와 레슨 기록을 사용합니다.`))}catch(e){a(e instanceof SyntaxError?E(`That text is not complete progress data. Copy all of it and try again.`,`진도 데이터가 완전하지 않습니다. 전체를 복사해 다시 시도하세요.`):e.message)}},children:E(`Replace my progress with this`,`내 진도를 이것으로 바꾸기`)})}),j.jsx(`p`,{role:`status`,children:i})]})}function t4({id:e,progress:t,go:n,complete:r}){let{lesson:i,module:a}=an.get(e),o=g.useMemo(()=>i.body.split(/^@lab (.+)$/m),[i,ne()]),s=g.useRef(null),c=a.lessons.indexOf(i),l=a.lessons[c+1];return j.jsxs(`article`,{className:`lesson`,ref:s,children:[j.jsxs(`p`,{className:`eyebrow`,"data-silent":!0,children:[E(`Module ${a.n}, lesson ${c+1} of ${a.lessons.length} · about ${i.minutes} minutes`,`모듈 ${a.n}, 레슨 ${c+1}/${a.lessons.length} · 약 ${i.minutes}분`),t.lessons[e]?E(` · completed`,` · 완료`):``]}),j.jsx(`h1`,{children:i.title}),j.jsx(Sr,{root:s,label:`Listen to this lesson`}),o.map((e,t)=>t%2?j.jsx(g.Fragment,{children:C2[e.trim()]()},t):e.trim()&&j.jsx(ny,{text:e},t)),j.jsxs(`div`,{className:`actions`,children:[c>0&&j.jsx(`button`,{onClick:()=>n({page:`lesson`,id:a.lessons[c-1].id}),children:E(`Previous`,`이전`)}),j.jsx(`button`,{className:`primary`,onClick:()=>{r(),n(l?{page:`lesson`,id:l.id}:{page:`assess`,id:`quiz-${a.id}`})},children:l?E(`Complete and continue: ${l.title}`,`완료하고 계속하기: ${l.title}`):E(`Complete and go to the quiz`,`완료하고 퀴즈로 가기`)}),!l&&j.jsx(`button`,{onClick:()=>{r(),n({page:`practice`,id:a.id})},children:E(`Practise first`,`먼저 연습하기`)})]})]})}function n4({progress:e,rename:t}){let n=(e.results.final??[]).find(e=>e.passed);if(!n)return j.jsxs(`article`,{children:[j.jsx(`h1`,{children:E(`Certificate`,`수료증`)}),j.jsx(`p`,{children:E(`Pass the final exam to unlock this page.`,`기말시험을 통과하면 이 페이지가 열립니다.`)})]});let r=Tt.reduce((t,n)=>t+ge(e,`quiz-${n.id}`),0)/Tt.length;return j.jsxs(`article`,{children:[j.jsxs(`label`,{className:`number noprint`,children:[E(`Name on the certificate`,`수료증에 넣을 이름`),` `,j.jsx(`input`,{type:`text`,value:e.name,maxLength:80,onChange:e=>t(e.target.value)})]}),j.jsxs(`section`,{className:`certificate`,children:[j.jsx(`p`,{children:E(`Certificate of completion`,`수료증`)}),j.jsx(`h1`,{children:e.name.trim()||E(`Your name`,`이름`)}),j.jsx(`p`,{children:E(`passed the coursework`,`위 사람은 아래 과정을 통과했습니다`)}),j.jsx(`h2`,{children:E(`From attention to modern hybrid models`,`Attention부터 최신 hybrid 모델까지`)}),j.jsxs(`dl`,{children:[j.jsxs(`div`,{children:[j.jsx(`dt`,{children:E(`Quizzes, average`,`퀴즈 평균`)}),j.jsxs(`dd`,{children:[Math.floor(r*100+1e-9),`%`]})]}),j.jsxs(`div`,{children:[j.jsx(`dt`,{children:E(`Midterm`,`중간시험`)}),j.jsxs(`dd`,{children:[Math.floor(ge(e,`midterm`)*100+1e-9),`%`]})]}),j.jsxs(`div`,{children:[j.jsx(`dt`,{children:E(`Final exam`,`기말시험`)}),j.jsxs(`dd`,{children:[Math.floor(ge(e,`final`)*100+1e-9),`%`]})]})]}),j.jsx(`p`,{children:new Date(n.at).toLocaleDateString(E(`en-US`,`ko-KR`),{dateStyle:`long`})}),j.jsx(`p`,{className:`small`,children:E(`A personal self-study record, not an accredited qualification.`,`개인 학습 기록이며 공인 자격이 아닙니다.`)})]})]})}n.createRoot(document.getElementById(`root`)).render(j.jsx(function(){let[e,t]=g.useState(null),[n,r]=g.useState(``),[i,a]=g.useState(``),[o,s]=g.useState({page:`home`}),[c,l]=g.useState(null),u=g.useRef(null),d=g.useRef(null),f=g.useRef(null),[p,m]=g.useState(!1),[h,v]=g.useState(ne()),y=h===`en`?`ko`:`en`,b=j.jsx(`button`,{className:`lang`,lang:y,onClick:()=>{re(y),v(y)},children:y===`ko`?`한국어`:`English`}),S=g.useCallback(e=>{u.current=e,t(e)},[]);g.useEffect(()=>{let e=()=>de().then(S,e=>a(String(e)));return e(),function(e){if(ue())return()=>void 0;navigator.storage?.persist?.().catch(()=>!1);let t=t=>{(t.key===le||t.key===null)&&e()};return addEventListener(`storage`,t),()=>removeEventListener(`storage`,t)}(e)},[S]);let C=g.useCallback(e=>{let t=e(u.current);S(t),function(e){let t=JSON.stringify(e),n=me.then(async()=>{if(ue()){let{invoke:e}=await se(async()=>{let{invoke:e}=await import(`./core-CwxXejkd.js`);return{invoke:e}},[],import.meta.url);await e(`save_progress`,{data:t})}else localStorage.setItem(le,t)});return me=n.catch(()=>void 0),n}(t).then(()=>r(``),e=>r(E(`Your progress could not be saved: ${e}`,`진도를 저장하지 못했습니다: ${e}`)))},[S]),w=g.useCallback(e=>{_.flushSync(()=>{s(e),l(null),m(!1)}),d.current?.scrollTo(0,0),d.current?.focus()},[]),T=g.useCallback(e=>{history.pushState(e,``),w(e)},[w]);if(g.useEffect(()=>{let e=e=>w(e.state??{page:`home`});return addEventListener(`popstate`,e),()=>removeEventListener(`popstate`,e)},[w]),g.useEffect(()=>{if(!p)return;f.current?.focus();let e=e=>{e.key===`Escape`&&m(!1)};return addEventListener(`keydown`,e),()=>removeEventListener(`keydown`,e)},[p]),i)return j.jsxs(`main`,{className:`center`,children:[j.jsx(`h1`,{children:E(`Your saved progress could not be read`,`저장된 진도를 읽을 수 없습니다`)}),j.jsx(`p`,{children:i}),j.jsx(`p`,{children:E(`Nothing has been changed. Close the app if you want to inspect or back up the file first.`,`바뀐 것은 없습니다. 파일을 먼저 확인하거나 백업하려면 앱을 닫으세요.`)}),j.jsx(`button`,{onClick:()=>{a(``),S(ce())},children:E(`Continue with empty progress (replaces the file at the next save)`,`빈 진도로 계속하기 (다음에 저장할 때 파일을 덮어씁니다)`)})]});if(!e)return j.jsx(`main`,{className:`center`,children:E(`Loading…`,`불러오는 중…`)});let ee=t=>{let n=un.get(t),r=(e.results[t]??[]).slice(-1).flatMap(e=>e.ids),i=crypto.getRandomValues(new Uint32Array(1))[0],a={spec:t,seed:i,ids:x(n,Et,i,r),startedAt:Date.now(),responses:{}};C(e=>({...e,active:a})),l(null),d.current?.scrollTo(0,0)},te=(e,t)=>{C(n=>({...n,active:null,results:{...n.results,[t.attempt.spec]:[...n.results[t.attempt.spec]??[],e]}})),l(t),d.current?.scrollTo(0,0)},D=o.page===`lesson`?an.get(o.id).module.id:o.page===`practice`?o.id:o.page===`assess`?o.id.replace(`quiz-`,``):``,ie=(t,n)=>j.jsxs(`button`,{className:`nav-exam`,disabled:!fn(e,t),"aria-current":o.page===`assess`&&o.id===t?`page`:void 0,onClick:()=>T({page:`assess`,id:t}),children:[he(e,t)?`✓ `:``,n,!fn(e,t)&&j.jsx(`span`,{className:`lock`,children:E(`locked`,`잠김`)})]});return j.jsxs(`div`,{className:p?`app menu-open`:`app`,children:[j.jsxs(`div`,{className:`topbar`,children:[j.jsx(`button`,{"aria-expanded":p,"aria-controls":`course-nav`,onClick:()=>m(!p),children:p?E(`Close`,`닫기`):E(`Course menu`,`코스 메뉴`)}),j.jsx(`button`,{className:`topbar-title`,onClick:()=>T({page:`home`}),children:`Transformer Coursework`}),b]}),p&&j.jsx(`div`,{className:`scrim`,onClick:()=>m(!1)}),j.jsxs(`nav`,{id:`course-nav`,ref:f,tabIndex:-1,"aria-label":E(`Course`,`코스`),children:[j.jsxs(`div`,{className:`brand-row`,children:[j.jsx(`button`,{className:`brand`,onClick:()=>T({page:`home`}),children:`Transformer Coursework`}),b]}),Tt.map(t=>{let n=dn(e,t),r=`quiz-${t.id}`;return j.jsxs(`div`,{children:[j.jsxs(`details`,{open:D===t.id,children:[j.jsxs(`summary`,{children:[j.jsxs(`span`,{children:[t.n,`. `,t.title]}),he(e,r)?j.jsx(`span`,{className:`ok`,children:E(`passed`,`통과`)}):!n&&j.jsx(`span`,{className:`lock`,children:E(`locked`,`잠김`)})]}),t.lessons.map(t=>j.jsxs(`button`,{disabled:!n,"aria-current":o.page===`lesson`&&o.id===t.id?`page`:void 0,onClick:()=>T({page:`lesson`,id:t.id}),children:[j.jsx(`i`,{children:e.lessons[t.id]?`✓`:``}),t.title]},t.id)),j.jsxs(`button`,{disabled:!n,"aria-current":o.page===`practice`&&o.id===t.id?`page`:void 0,onClick:()=>T({page:`practice`,id:t.id}),children:[j.jsx(`i`,{}),E(`Practice (not graded)`,`연습 (채점 없음)`)]}),j.jsxs(`button`,{disabled:!n,"aria-current":o.page===`assess`&&o.id===r?`page`:void 0,onClick:()=>T({page:`assess`,id:r}),children:[j.jsx(`i`,{children:he(e,r)?`✓`:``}),E(`Graded quiz`,`채점 퀴즈`)]})]},`${t.id}-${D===t.id}`),t.n===4&&ie(`midterm`,E(`Midterm exam`,`중간시험`))]},t.id)}),ie(`final`,E(`Final exam`,`기말시험`)),j.jsxs(`button`,{className:`nav-exam`,disabled:!he(e,`final`),onClick:()=>T({page:`certificate`}),children:[E(`Certificate`,`수료증`),!he(e,`final`)&&j.jsx(`span`,{className:`lock`,children:E(`locked`,`잠김`)})]})]}),j.jsxs(`main`,{ref:d,tabIndex:-1,inert:p,children:[n&&j.jsx(`p`,{className:`banner bad`,role:`alert`,children:n}),o.page===`home`&&j.jsx(E2,{progress:e,go:T,replace:e=>C(()=>e)}),o.page===`lesson`&&j.jsx(t4,{id:o.id,progress:e,go:T,complete:()=>C(e=>({...e,lessons:{...e.lessons,[o.id]:Date.now()}}))},o.id),o.page===`practice`&&j.jsx(cy,{moduleId:o.id},o.id),o.page===`assess`&&j.jsx(sy,{id:o.id,progress:e,review:c,go:T,start:()=>ee(o.id),finish:te,respond:(e,t)=>C(n=>n.active?{...n,active:{...n.active,responses:{...n.active.responses,[e]:t}}}:n),abandon:()=>C(e=>({...e,active:null}))},o.id),o.page===`certificate`&&j.jsx(n4,{progress:e,rename:e=>C(t=>({...t,name:e}))})]})]})},{}));
