@@ -558,23 +558,44 @@ Follow the shapes, because most attention bugs are shape bugs:
 
 \`\`\`python
 import math, torch
-import torch.nn.functional as F
+from torch import nn
 
-def self_attention(x, W_q, W_k, W_v):
-    # x: (B, T, d)
-    q, k, v = W_q(x), W_k(x), W_v(x)
-    scores = q @ k.transpose(-2, -1) / math.sqrt(k.size(-1))  # (B, T, T)
-    weights = scores.softmax(dim=-1)                          # each row sums to 1
-    return weights @ v                                        # (B, T, d_v)
+d, d_k = 512, 64
+W_q = nn.Linear(d, d_k, bias=False)
+W_k = nn.Linear(d, d_k, bias=False)
+W_v = nn.Linear(d, d_k, bias=False)
+
+def self_attention(x):
+    q = W_q(x)
+    k = W_k(x)
+    v = W_v(x)
+    scores = q @ k.transpose(-2, -1)
+    scores = scores / math.sqrt(d_k)
+    weights = scores.softmax(dim=-1)
+    return weights @ v
 \`\`\`
+
+> @shapes $X$ 4x5 x | T \\times d ; × ; $W_Q$ 5x3 q | d \\times d_k ; = ; $Q$ 4x3 q | T \\times d_k
+> @shapes $X$ 4x5 x | T \\times d ; × ; $W_K$ 5x3 k | d \\times d_k ; = ; $K$ 4x3 k | T \\times d_k
+> @shapes $X$ 4x5 x | T \\times d ; × ; $W_V$ 5x3 v | d \\times d_k ; = ; $V$ 4x3 v | T \\times d_k
+>
+> **Line by line.** The input \`x\` has the shape \`(B, T, d)\`: \`B\` sequences in one batch, \`T\` tokens in each, \`d\` numbers per token. The picture shows one sequence: the same $X$ goes through three different matrices.
+>
+> - \`W_q = nn.Linear(d, d_k, bias=False)\`: a **linear layer**. It holds one learned matrix, here $W_Q$, which turns a row of 512 numbers into a row of 64. The matrix starts out random, and training changes it.
+> - \`q = W_q(x)\`: a layer is called like a function, and it multiplies its input by its matrix. So this line is $Q = XW_Q$. Now every token has a query, and \`q\` has the shape \`(B, T, d_k)\`.
+> - \`k = W_k(x)\` and \`v = W_v(x)\`: the same \`x\` again, but other matrices. So one token gets three different rows: what it is looking for, what it can be found by, and what it passes on. You will often see all three in one line: \`q, k, v = W_q(x), W_k(x), W_v(x)\`.
+> - \`q @ k.transpose(-2, -1)\`: \`@\` multiplies matrices, and \`transpose\` turns $K$ on its side. This is $QK^\\top$, every query with every key. The shape is \`(B, T, T)\`.
+> - \`scores / math.sqrt(d_k)\`: the scaling from lesson 2.
+> - \`scores.softmax(dim=-1)\`: turns every row of scores into weights that add up to 1.
+> - \`weights @ v\`: blends the values with those weights. Every token gets one new row: \`(B, T, d_k)\`.
 
 Three lines carry the usual mistakes:
 
 - \`transpose(-2, -1)\` swaps the last two axes only. Using \`.T\` on a batched tensor also flips the batch axis.
 - \`softmax(dim=-1)\` normalizes over keys. With \`dim=-2\`, each *key's* weights would sum to 1 across queries, which is a different operation. The code runs either way.
-- Scale by the size of \`k\`, not by the model width.
+- Scale by \`d_k\`, the size of a key, and not by \`d\`, the model width.
 
-In production code, prefer \`F.scaled_dot_product_attention(q, k, v)\`. It computes the same thing with faster, memory-saving kernels.
+In production code, prefer \`F.scaled_dot_product_attention(q, k, v)\`, where \`F\` is \`torch.nn.functional\`. It computes the same thing with faster, memory-saving kernels.
 
 ## The attention matrix is data-dependent
 
@@ -611,12 +632,24 @@ Sometimes a token must not read another token. The rule is simple: set that scor
 
 **Padding mask.** Sequences in a batch have different lengths, so short ones are padded. Padding carries no meaning and must not be read.
 
+In code, the causal mask goes between the scores and the softmax:
+
 \`\`\`python
-T = scores.size(-1)
-allowed = torch.ones(T, T, dtype=torch.bool, device=scores.device).tril()
-scores = scores.masked_fill(~allowed, float("-inf"))
+allowed = torch.ones_like(scores).tril()
+blocked = allowed == 0
+scores = scores.masked_fill(
+    blocked, float("-inf")
+)
 weights = scores.softmax(dim=-1)
 \`\`\`
+
+> **Line by line.**
+>
+> - \`torch.ones_like(scores)\`: a table full of ones, with the same shape as the scores.
+> - \`.tril()\`: keeps the lower triangle and turns the rest into 0. Row $t$ now has a 1 for every token it may read: itself and the ones before it.
+> - \`blocked = allowed == 0\`: true wherever the table has a 0, so for every token that comes later.
+> - \`masked_fill\`: writes −∞ into the blocked places and leaves the other scores alone.
+> - \`scores.softmax(dim=-1)\`: $e^{-\\infty} = 0$, so a blocked token gets a weight of exactly 0. The other weights in the row still add up to 1.
 
 ## Why not zero the weights afterwards?
 
@@ -669,12 +702,26 @@ Each head works in a smaller space, so the total work is about the same as one f
 
 \`\`\`python
 B, T, d = x.shape
-q = W_q(x).view(B, T, h, d // h).transpose(1, 2)  # (B, h, T, d_head)
-k = W_k(x).view(B, T, h, d // h).transpose(1, 2)
-v = W_v(x).view(B, T, h, d // h).transpose(1, 2)
-o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-o = W_o(o.transpose(1, 2).reshape(B, T, d))
+q = W_q(x).view(B, T, h, d // h)
+k = W_k(x).view(B, T, h, d // h)
+v = W_v(x).view(B, T, h, d // h)
+q = q.transpose(1, 2)
+k = k.transpose(1, 2)
+v = v.transpose(1, 2)
+o = F.scaled_dot_product_attention(
+    q, k, v, is_causal=True
+)
+o = o.transpose(1, 2).reshape(B, T, d)
+o = W_o(o)
 \`\`\`
+
+> **Line by line.**
+>
+> - \`W_q(x).view(B, T, h, d // h)\`: makes the queries of all heads at once, then cuts each row of \`d\` numbers into \`h\` short rows, one per head. \`//\` divides without a remainder: with 512 numbers and 8 heads, every short row has 64.
+> - \`q.transpose(1, 2)\`: swaps the axes of tokens and heads. The shape is now \`(B, h, T, d // h)\`: every head has its own small table with one row per token.
+> - \`F.scaled_dot_product_attention\`: scores, scaling, mask, softmax and blending in one call, for all heads side by side. \`F\` is \`torch.nn.functional\`, and \`is_causal=True\` adds the causal mask.
+> - \`o.transpose(1, 2).reshape(B, T, d)\`: swaps the axes back and joins the \`h\` short rows of each token into one long row. This is $\\operatorname{Concat}$.
+> - \`o = W_o(o)\`: multiplies by the last learned matrix, $W_O$, which mixes the heads.
 
 The \`transpose\` puts \`h\` beside the batch axis so that each head attends independently. Calling \`.view(B, h, T, d // h)\` directly has the right shape, but it scrambles tokens and features together.
 
@@ -776,6 +823,8 @@ Compare that with $4d^2$ for attention: in a classic block, about two thirds of 
 
 The 2017 transformer normalized *after* the addition: $\\text{Norm}(x + f(x))$. Most later language models normalize the *input* of each sublayer instead, as in the equations above. In pre-norm, the belt itself is never normalized between blocks, which leaves the direct gradient route intact and makes deep stacks easier to train.
 
+In code, a pre-norm block is two lines:
+
 \`\`\`python
 class Block(nn.Module):
     def forward(self, x):
@@ -783,6 +832,14 @@ class Block(nn.Module):
         x = x + self.ffn(self.norm2(x))
         return x
 \`\`\`
+
+> **Line by line.**
+>
+> - \`class Block(nn.Module)\`: a building block that owns four learned layers: \`self.norm1\`, \`self.attn\`, \`self.norm2\` and \`self.ffn\`. They are created once, in a part that is not shown.
+> - \`self.attn(self.norm1(x))\`: read it from the inside out. First \`x\` is normalized, then attention lets the tokens read each other.
+> - \`x = x + self.attn(self.norm1(x))\`: the result is *added* to \`x\` and does not replace it. This is the conveyor belt.
+> - \`x = x + self.ffn(self.norm2(x))\`: the same pattern with the FFN, which works on every token by itself.
+> - \`return x\`: the shape is still \`(B, T, d)\`, as at the start. That is why blocks can be stacked.
 
 <details><summary>Work it out: d = 1024, classic FFN with 4x expansion, no biases. Parameters in one block, ignoring norms?</summary>
 
@@ -869,12 +926,22 @@ $$
 ## The off-by-one that everyone meets
 
 \`\`\`python
-logits = model(tokens)            # (B, T, vocab)
+logits = model(tokens)
+guesses = logits[:, :-1]
+answers = tokens[:, 1:]
 loss = F.cross_entropy(
-    logits[:, :-1].reshape(-1, vocab),   # predictions made at positions 0..T-2
-    tokens[:, 1:].reshape(-1),           # the tokens that followed
+    guesses.reshape(-1, vocab),
+    answers.reshape(-1),
 )
 \`\`\`
+
+> **Line by line.**
+>
+> - \`logits = model(tokens)\`: one score for every word of the vocabulary, at every position: \`(B, T, vocab)\`.
+> - \`logits[:, :-1]\`: all sequences, and all positions except the last. Nothing follows the last token, so its guess cannot be checked.
+> - \`tokens[:, 1:]\`: all sequences, and all tokens except the first. Now every guess stands beside the token that really came next.
+> - \`guesses.reshape(-1, vocab)\`: joins all sequences into one long list of guesses. The \`-1\` means "work out this length for me".
+> - \`F.cross_entropy\`: applies softmax, takes $-\\log p$ of each right answer and averages.
 
 If you forget the shift, the model is asked to predict the token it is currently looking at. The loss falls quickly to near zero and the model has learned nothing useful. **A loss that is too good is a symptom.** The same symptom appears when the causal mask is missing.
 
@@ -1381,21 +1448,35 @@ $$
 > - Example: for $\\phi = 90°$, the pair $(x_1, x_2)$ becomes $(-x_2, x_1)$.
 
 \`\`\`python
-def rope_cache(T, d_head, base=10000.0, start=0):
-    inv_freq = base ** (-torch.arange(0, d_head, 2).float() / d_head)  # (d_head/2,)
-    pos = torch.arange(start, start + T).float()
-    angles = torch.outer(pos, inv_freq)                                # (T, d_head/2)
+def rope_cache(T, d_head,
+               base=10000.0, start=0):
+    i = torch.arange(0, d_head, 2).float()
+    speed = base ** (-i / d_head)
+    pos = torch.arange(T).float() + start
+    angles = torch.outer(pos, speed)
     return angles.cos(), angles.sin()
 
 def apply_rope(x, cos, sin):
-    # x: (B, h, T, d_head)
     x1, x2 = x[..., 0::2], x[..., 1::2]
-    out = torch.stack((x1 * cos - x2 * sin,
-                       x1 * sin + x2 * cos), dim=-1)
+    y1 = x1 * cos - x2 * sin
+    y2 = x1 * sin + x2 * cos
+    out = torch.stack((y1, y2), dim=-1)
     return out.flatten(-2)
 
-q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)   # not v
+q = apply_rope(q, cos, sin)
+k = apply_rope(k, cos, sin)
 \`\`\`
+
+> **Line by line.** The first function prepares all angles once. The second one turns the vectors.
+>
+> - \`torch.arange(0, d_head, 2)\`: the numbers 0, 2, 4 and so on, one for each pair.
+> - \`speed = base ** (-i / d_head)\`: the speed $\\theta_i$ of every pair. \`**\` means "to the power of".
+> - \`pos = torch.arange(T).float() + start\`: the positions of the tokens. \`start\` is needed with a KV cache, where a new token does not stand at position 0.
+> - \`torch.outer(pos, speed)\`: every position times every speed. The table of angles has the shape \`(T, d_head / 2)\`.
+> - \`x1, x2 = x[..., 0::2], x[..., 1::2]\`: every second number of each row, starting with the first and with the second. These are the two numbers of each pair. The \`...\` stands for all the other axes.
+> - \`y1\` and \`y2\`: the turned pair, exactly as in the formula above.
+> - \`torch.stack((y1, y2), dim=-1)\` and \`out.flatten(-2)\`: put the two numbers of each pair side by side again. The row has its old length and order.
+> - \`q = apply_rope(q, cos, sin)\`: \`q\` and \`k\` are turned, but \`v\` is not. Position decides who is read, and must not change what is passed on.
 
 ## Where it goes
 
@@ -1581,11 +1662,20 @@ Several later models, including the DeltaNet family, drop the denominator and no
 
 Softmax is *sharp*: with an exponential, one good match can drown out a thousand poor ones. A plain dot product is not. A thousand poor matches with a small score each can add up to more than one good match. This is the main reason linear attention has weaker **recall**, and the next lessons make it visible.
 
+In code, moving the brackets looks like this:
+
 \`\`\`python
-# Bidirectional linear attention, no normalizer. q, k, v: (B, T, d)
-context = k.transpose(-2, -1) @ v    # (B, d, d): size does not depend on T
-out = q @ context                    # (B, T, d)
+# q, k, v: (B, T, d)
+context = k.transpose(-2, -1) @ v
+out = q @ context
 \`\`\`
+
+> **Line by line.**
+>
+> - \`context = k.transpose(-2, -1) @ v\`: this is $K^\\top V$, the bracket that is now computed first. The shape is \`(B, d, d)\`, however long the text is.
+> - \`out = q @ context\`: every query reads from this one small table: \`(B, T, d)\`.
+>
+> This is the plainest version. Every token reads the whole text, also what comes later, and nothing makes the weights add up to 1.
 
 <details><summary>Work it out: T = 10,000 and d = 100. Count multiplications for both bracket orders.</summary>
 
@@ -2062,15 +2152,31 @@ It mixes the last few tokens (kernel size 4 in Qwen3-Next) *before* keys are for
 ## A readable reference implementation
 
 \`\`\`python
-def gated_delta_step(S, q, k, v, alpha, beta):
-    # S: (B, h, d_v, d_k);  q, k: (B, h, d_k);  v: (B, h, d_v);  alpha, beta: (B, h, 1, 1)
+def read(S, k):
+    return (S @ k[..., None])[..., 0]
+
+def outer(v, k):
+    return v[..., None] * k[..., None, :]
+
+def gated_delta_step(
+        S, q, k, v, alpha, beta):
     k = F.normalize(k, dim=-1)
     q = F.normalize(q, dim=-1)
-    old = torch.einsum("bhvk,bhk->bhv", S, k)              # read before writing
-    S = alpha * (S - beta * torch.einsum("bhv,bhk->bhvk", old, k))
-    S = S + beta * torch.einsum("bhv,bhk->bhvk", v, k)
-    return S, torch.einsum("bhvk,bhk->bhv", S, q)
+    old = read(S, k)
+    S = S - beta * outer(old, k)
+    S = alpha * S + beta * outer(v, k)
+    return S, read(S, q)
 \`\`\`
+
+> **Line by line.** One token, all heads at once. The state \`S\` has the shape \`(B, h, d_v, d_k)\`. \`q\` and \`k\` have \`(B, h, d_k)\`, \`v\` has \`(B, h, d_v)\`, and \`alpha\` and \`beta\` hold one number per head: \`(B, h, 1, 1)\`.
+>
+> - \`(S @ k[..., None])[..., 0]\`: the product $Sk$, which asks the memory for the value of a key. \`[..., None]\` makes the key a column, as the matrix product needs it, and \`[..., 0]\` makes the answer a plain list again.
+> - \`v[..., None] * k[..., None, :]\`: the outer product $vk^\\top$, a table with every number of \`v\` times every number of \`k\`.
+> - \`F.normalize(k, dim=-1)\`: gives every key the length 1, so that erasing removes exactly the old value.
+> - \`old = read(S, k)\`: what the memory says for this key now. It must be read before anything is written.
+> - \`S = S - beta * outer(old, k)\`: erases the old value, as strongly as $\\beta$ says.
+> - \`S = alpha * S + beta * outer(v, k)\`: fades the whole memory by $\\alpha$, then writes the new value.
+> - \`read(S, q)\`: the output is what the updated memory answers to the query.
 
 Notice that the erase uses an **outer product** and never forms the $d_k \\times d_k$ matrix $I - \\beta k k^\\top$. That keeps the step at $O(d_v d_k)$ per head, where the naive matrix product would cost $O(d_v d_k^2)$.
 
@@ -2157,14 +2263,27 @@ This is a use of the **WY representation** from numerical linear algebra, which 
 
 Scalars commute with matrices, so the gates can be pulled out as cumulative products. The dot products inside the triangular system are then rescaled by ratios of those products. The structure of the algorithm does not change, and the paper reports essentially the same throughput as DeltaNet.
 
+In code, one chunk looks like this:
+
 \`\`\`python
-# alpha = 1, one chunk, S0 given. K: (C, d_k), V: (C, d_v), beta: (C,), S0: (d_v, d_k)
-G = K @ K.T                                          # (C, C)
-A = torch.eye(C) + beta[:, None] * G.tril(-1)        # lower-triangular
-rhs = beta[:, None] * (V - K @ S0.T)                 # (C, d_v)
-U = torch.linalg.solve_triangular(A, rhs, upper=False)
-S1 = S0 + U.T @ K                                    # same as the token-by-token loop
+G = K @ K.T
+b = beta[:, None]
+A = torch.eye(C) + b * G.tril(-1)
+rhs = b * (V - K @ S0.T)
+U = torch.linalg.solve_triangular(
+    A, rhs, upper=False
+)
+S1 = S0 + U.T @ K
 \`\`\`
+
+> **Line by line.** One chunk of \`C\` tokens, with $\\alpha = 1$. \`K\` has the shape \`(C, d_k)\`, \`V\` has \`(C, d_v)\`, \`beta\` is a list of \`C\` numbers, and the state before the chunk, \`S0\`, has \`(d_v, d_k)\`.
+>
+> - \`G = K @ K.T\`: every key times every key, \`(C, C)\`. It tells how much one write disturbs another.
+> - \`b = beta[:, None]\`: stands the list on end as a column, so that row $t$ is multiplied by its own $\\beta_t$.
+> - \`A = torch.eye(C) + b * G.tril(-1)\`: \`eye\` is the identity matrix, with ones on the diagonal. \`tril(-1)\` keeps only what is below the diagonal, so every token sees only earlier writes.
+> - \`rhs = b * (V - K @ S0.T)\`: what every token would write if it knew only the old state.
+> - \`torch.linalg.solve_triangular\`: finds the $U$ for which $AU = \\text{rhs}$. \`upper=False\` says that $A$ is filled below the diagonal. Row $t$ of $U$ is $u_t$, what token $t$ really writes.
+> - \`S1 = S0 + U.T @ K\`: adds all \`C\` writes at once. The result is the same as with a loop over the tokens.
 
 <details><summary>Work it out: T = 4,096 and C = 64. How many sequential steps, and how large is each triangular system?</summary>
 
@@ -2213,14 +2332,25 @@ If the core has $L$ layers and runs $R$ times:
 
 Sharing saves **parameters**, not **compute**. This is the most common misunderstanding on this topic.
 
+The whole idea in code:
+
 \`\`\`python
 class Looped(nn.Module):
     def forward(self, tokens, R):
-        h = self.prelude(self.embed(tokens))
-        for _ in range(R):          # the same module every time
+        h = self.embed(tokens)
+        h = self.prelude(h)
+        for _ in range(R):
             h = self.core(h)
         return self.head(self.norm(h))
 \`\`\`
+
+> **Line by line.**
+>
+> - \`h = self.embed(tokens)\`: turns every token number into a vector.
+> - \`h = self.prelude(h)\`: a few ordinary layers that run only once.
+> - \`for _ in range(R)\`: repeats the next line \`R\` times. The \`_\` is a counter that nobody needs.
+> - \`h = self.core(h)\`: the output goes in again as the input. It is the same module with the same weights every time. An ordinary model would use a new layer in each round.
+> - \`self.head(self.norm(h))\`: one last norm, then a score for every word of the vocabulary.
 
 ## A short history
 
@@ -2389,13 +2519,21 @@ Backpropagation needs the activations of every layer in every loop. With $R$ loo
 
 \`\`\`python
 h = h0
-with torch.no_grad():                # early loops: forward only
+with torch.no_grad():
     for _ in range(R - k):
         h = core(h, e)
-for _ in range(k):                   # last k loops: with gradients
+for _ in range(k):
     h = core(h, e)
 loss = F.cross_entropy(head(h), target)
 \`\`\`
+
+> **Line by line.**
+>
+> - \`h = h0\`: the starting state. \`e\` is the output of the prelude, which every loop gets to see again.
+> - \`with torch.no_grad()\`: what is indented below it only runs forward. PyTorch stores no activations there, so it costs no extra memory and gives no gradients.
+> - \`for _ in range(R - k)\`: the early loops.
+> - \`for _ in range(k)\`: the last \`k\` loops. It is the same \`core\`, but now everything is stored for the way back.
+> - \`F.cross_entropy(head(h), target)\`: compares the final guess with the right answer. The gradient runs back through \`k\` loops and stops there.
 
 Huginn uses $k = 8$ with an average of 32 loops. The gradient is biased, because the influence of early loops through $h$ is ignored. But the weights are shared, so they still receive a training signal from the last $k$ uses.
 
@@ -2447,17 +2585,30 @@ A strong promise of looping is **adaptive compute**: easy tokens leave early, an
 - **Learned halting**: a small head outputs a probability of stopping. The Universal Transformer does this per token, using Adaptive Computation Time.
 - **Convergence**: stop when the output barely changes from one loop to the next, for example when the KL divergence between successive predictions is below a threshold.
 
+The convergence rule in code:
+
 \`\`\`python
 prev = None
 for r in range(max_loops):
     h = core(h, e)
     logp = head(h).log_softmax(-1)
     if prev is not None:
-        kl = (logp.exp() * (logp - prev)).sum(-1)   # KL(current || previous)
+        ratio = logp - prev
+        kl = (logp.exp() * ratio).sum(-1)
         if (kl < tol).all():
             break
     prev = logp
 \`\`\`
+
+> **Line by line.**
+>
+> - \`prev = None\`: there is no earlier guess to compare with yet.
+> - \`logp = head(h).log_softmax(-1)\`: the guess after this loop, as the logarithm of each probability.
+> - \`ratio = logp - prev\`: how much each probability has changed since the last loop. A difference of logarithms is the logarithm of a ratio.
+> - \`kl = (logp.exp() * ratio).sum(-1)\`: the KL divergence. \`exp\` turns the logarithms back into probabilities, and these weigh the changes. The result is 0 when both guesses are equal.
+> - \`if (kl < tol).all()\`: true when the change is below the limit \`tol\` for every token in the batch.
+> - \`break\`: ends the looping early.
+> - \`prev = logp\`: remembers this guess for the next round.
 
 A stable answer is not the same as a correct answer. A convergence rule tells you that more loops will not help, not that the result is right.
 
@@ -2627,18 +2778,33 @@ $$
 
 Expanding gives four terms. If $z_w = 0$, two of them vanish, including the only one that depends on the input at run time and on $z_w$. So a common choice is **symmetric weights and affine activations**.
 
+Both directions in code:
+
 \`\`\`python
 def quantize_affine(x, bits=8):
-    lo, hi = x.min().clamp(max=0), x.max().clamp(min=0)   # range must contain 0
+    lo = x.min().clamp(max=0)
+    hi = x.max().clamp(min=0)
     qmax = 2 ** bits - 1
     s = (hi - lo).clamp(min=1e-8) / qmax
     z = torch.round(-lo / s)
-    q = torch.clamp(torch.round(x / s) + z, 0, qmax)
+    q = torch.round(x / s) + z
+    q = q.clamp(0, qmax)
     return q.to(torch.uint8), s, z
 
 def dequantize(q, s, z):
     return (q.float() - z) * s
 \`\`\`
+
+> **Line by line.**
+>
+> - \`lo = x.min().clamp(max=0)\`: the smallest value, but never above 0. \`hi\` is the largest value, but never below 0. This way the range always contains 0.
+> - \`qmax = 2 ** bits - 1\`: the largest integer, 255 for 8 bits.
+> - \`s = (hi - lo).clamp(min=1e-8) / qmax\`: the step size, the range divided by the number of steps. The \`clamp\` prevents a step of 0 when all values are 0.
+> - \`z = torch.round(-lo / s)\`: the zero-point, the integer that stands for 0.
+> - \`q = torch.round(x / s) + z\`: how many steps a value is away from 0, shifted by the zero-point.
+> - \`q = q.clamp(0, qmax)\`: moves integers that fall outside back to the edge.
+> - \`q.to(torch.uint8)\`: stores every value in a single byte.
+> - \`(q.float() - z) * s\`: the way back. Undo the shift, then multiply by the step size.
 
 Dequantize must convert to float *before* subtracting. In \`uint8\`, $3 - 5$ wraps around to 254.
 
@@ -2724,9 +2890,17 @@ Simulate quantization in the forward pass, so the model learns weights that surv
 
 \`\`\`python
 def fake_quant(x, s, qmax):
-    x_hat = torch.clamp(torch.round(x / s), -qmax, qmax) * s
-    return x + (x_hat - x).detach()   # forward: x_hat    backward: identity
+    q = torch.round(x / s)
+    x_hat = q.clamp(-qmax, qmax) * s
+    return x + (x_hat - x).detach()
 \`\`\`
+
+> **Line by line.**
+>
+> - \`q = torch.round(x / s)\`: the nearest step on the grid.
+> - \`x_hat = q.clamp(-qmax, qmax) * s\`: cuts off what does not fit and goes straight back to real numbers. \`x_hat\` is \`x\` with the rounding error in it.
+> - \`(x_hat - x).detach()\`: the rounding error, treated as a fixed number. \`detach\` hides it from the gradient.
+> - \`return x + (x_hat - x).detach()\`: on the way forward this is exactly \`x_hat\`. On the way back only the \`x\` in front counts, so the gradient passes as if nothing had been rounded.
 
 This simple version passes gradients even for clipped values. More careful ones set the gradient to zero there.
 
@@ -2856,7 +3030,7 @@ config = {
 Ask these questions in order:
 
 1. **How big?** 48 layers of width 2,048.
-2. **What mixes tokens?** \`full_attention_interval: 4\` means every fourth layer is full attention. The other three are linear, here Gated DeltaNet.
+2. **What mixes tokens?** \`full_attention_interval: 4\` means every fourth layer is full attention. The other three are linear, here Gated DeltaNet. The lines that begin with \`linear_\` describe them: 16 key heads and 32 value heads of 128 numbers each, and a short convolution over 4 tokens.
 3. **How large is the cache?** 2 KV heads of 256, in the attention layers only.
 4. **How does it know position?** RoPE with base $10^7$, on a quarter of each head: 64 of 256 dimensions.
 5. **What mixes features?** A mixture of experts, with 10 of 512 experts active per token.
@@ -3367,23 +3541,44 @@ attention 버그는 대부분 shape 버그이므로 shape를 따라가 보세요
 
 \`\`\`python
 import math, torch
-import torch.nn.functional as F
+from torch import nn
 
-def self_attention(x, W_q, W_k, W_v):
-    # x: (B, T, d)
-    q, k, v = W_q(x), W_k(x), W_v(x)
-    scores = q @ k.transpose(-2, -1) / math.sqrt(k.size(-1))  # (B, T, T)
-    weights = scores.softmax(dim=-1)                          # each row sums to 1
-    return weights @ v                                        # (B, T, d_v)
+d, d_k = 512, 64
+W_q = nn.Linear(d, d_k, bias=False)
+W_k = nn.Linear(d, d_k, bias=False)
+W_v = nn.Linear(d, d_k, bias=False)
+
+def self_attention(x):
+    q = W_q(x)
+    k = W_k(x)
+    v = W_v(x)
+    scores = q @ k.transpose(-2, -1)
+    scores = scores / math.sqrt(d_k)
+    weights = scores.softmax(dim=-1)
+    return weights @ v
 \`\`\`
+
+> @shapes $X$ 4x5 x | T \\times d ; × ; $W_Q$ 5x3 q | d \\times d_k ; = ; $Q$ 4x3 q | T \\times d_k
+> @shapes $X$ 4x5 x | T \\times d ; × ; $W_K$ 5x3 k | d \\times d_k ; = ; $K$ 4x3 k | T \\times d_k
+> @shapes $X$ 4x5 x | T \\times d ; × ; $W_V$ 5x3 v | d \\times d_k ; = ; $V$ 4x3 v | T \\times d_k
+>
+> **한 줄씩 보면.** 입력 \`x\`의 shape는 \`(B, T, d)\`입니다. 한 batch에 sequence가 \`B\`개, sequence마다 token이 \`T\`개, token마다 숫자가 \`d\`개 있습니다. 그림은 sequence 하나를 나타냅니다. 같은 $X$가 서로 다른 행렬 세 개를 거칩니다.
+>
+> - \`W_q = nn.Linear(d, d_k, bias=False)\`: **linear layer**입니다. 학습되는 행렬 하나(여기서는 $W_Q$)를 가지고 있으며, 숫자 512개로 된 행을 64개로 된 행으로 바꿉니다. 행렬은 무작위 값에서 시작하고 training이 그 값을 바꿉니다.
+> - \`q = W_q(x)\`: layer는 함수처럼 부르며, 입력에 자기 행렬을 곱합니다. 그래서 이 줄은 $Q = XW_Q$입니다. 이제 token마다 query가 하나씩 생겼고, \`q\`의 shape는 \`(B, T, d_k)\`입니다.
+> - \`k = W_k(x)\`와 \`v = W_v(x)\`: 똑같은 \`x\`에 다른 행렬을 곱합니다. 그래서 token 하나가 서로 다른 행 세 개를 얻습니다. 무엇을 찾는지, 무엇으로 찾아지는지, 무엇을 넘겨주는지입니다. 세 줄을 한 줄로 쓴 코드도 자주 보게 됩니다. \`q, k, v = W_q(x), W_k(x), W_v(x)\`
+> - \`q @ k.transpose(-2, -1)\`: \`@\`는 행렬 곱이고 \`transpose\`는 $K$를 옆으로 눕힙니다. 모든 query와 모든 key를 곱한 $QK^\\top$입니다. shape는 \`(B, T, T)\`입니다.
+> - \`scores / math.sqrt(d_k)\`: 레슨 2에서 본 scaling입니다.
+> - \`scores.softmax(dim=-1)\`: score의 각 행을 합이 1인 weight로 바꿉니다.
+> - \`weights @ v\`: 그 weight로 value를 섞습니다. token마다 새로운 행이 하나씩 나옵니다. \`(B, T, d_k)\`
 
 흔한 실수는 다음 세 곳에서 나옵니다.
 
 - \`transpose(-2, -1)\`은 마지막 두 축만 바꿉니다. batch가 있는 tensor에 \`.T\`를 쓰면 batch 축까지 뒤집힙니다.
 - \`softmax(dim=-1)\`은 key 방향으로 정규화합니다. \`dim=-2\`로 하면 각 *key*의 weight를 모든 query에 걸쳐 더한 값이 1이 되는데, 이것은 다른 연산입니다. 코드는 어느 쪽이든 실행됩니다.
-- 모델 width가 아니라 \`k\`의 크기로 scaling하세요.
+- 모델 width인 \`d\`가 아니라 key의 크기인 \`d_k\`로 scaling하세요.
 
-실제 서비스 코드에서는 \`F.scaled_dot_product_attention(q, k, v)\`를 쓰는 것이 좋습니다. 같은 계산을 더 빠르고 메모리를 아끼는 kernel로 수행합니다.
+실제 서비스 코드에서는 \`F.scaled_dot_product_attention(q, k, v)\`를 쓰는 것이 좋습니다. \`F\`는 \`torch.nn.functional\`입니다. 같은 계산을 더 빠르고 메모리를 아끼는 kernel로 수행합니다.
 
 ## attention 행렬은 데이터에 따라 달라집니다
 
@@ -3420,12 +3615,24 @@ shape가 $(8, 100, 100)$이므로 $80{,}000$개입니다. $d_k$가 나타나지 
 
 **Padding mask.** 한 batch 안의 sequence들은 길이가 서로 다르므로 짧은 것에는 padding을 붙입니다. padding에는 아무 의미가 없으므로 읽으면 안 됩니다.
 
+코드에서 causal mask는 score와 softmax 사이에 들어갑니다.
+
 \`\`\`python
-T = scores.size(-1)
-allowed = torch.ones(T, T, dtype=torch.bool, device=scores.device).tril()
-scores = scores.masked_fill(~allowed, float("-inf"))
+allowed = torch.ones_like(scores).tril()
+blocked = allowed == 0
+scores = scores.masked_fill(
+    blocked, float("-inf")
+)
 weights = scores.softmax(dim=-1)
 \`\`\`
+
+> **한 줄씩 보면.**
+>
+> - \`torch.ones_like(scores)\`: score와 shape가 같고 1로 가득 찬 표입니다.
+> - \`.tril()\`: 아래쪽 삼각형만 남기고 나머지는 0으로 바꿉니다. 이제 $t$번째 행에는 읽어도 되는 token, 곧 자기 자신과 그 앞의 token 자리에만 1이 있습니다.
+> - \`blocked = allowed == 0\`: 표의 값이 0인 곳, 곧 뒤에 오는 모든 token에서 참입니다.
+> - \`masked_fill\`: 막힌 자리에 −∞를 쓰고 나머지 score는 그대로 둡니다.
+> - \`scores.softmax(dim=-1)\`: $e^{-\\infty} = 0$이므로 막힌 token의 weight는 정확히 0이 됩니다. 행에 남은 weight의 합은 여전히 1입니다.
 
 ## 나중에 weight를 0으로 만들면 안 될까요?
 
@@ -3478,12 +3685,26 @@ $$
 
 \`\`\`python
 B, T, d = x.shape
-q = W_q(x).view(B, T, h, d // h).transpose(1, 2)  # (B, h, T, d_head)
-k = W_k(x).view(B, T, h, d // h).transpose(1, 2)
-v = W_v(x).view(B, T, h, d // h).transpose(1, 2)
-o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-o = W_o(o.transpose(1, 2).reshape(B, T, d))
+q = W_q(x).view(B, T, h, d // h)
+k = W_k(x).view(B, T, h, d // h)
+v = W_v(x).view(B, T, h, d // h)
+q = q.transpose(1, 2)
+k = k.transpose(1, 2)
+v = v.transpose(1, 2)
+o = F.scaled_dot_product_attention(
+    q, k, v, is_causal=True
+)
+o = o.transpose(1, 2).reshape(B, T, d)
+o = W_o(o)
 \`\`\`
+
+> **한 줄씩 보면.**
+>
+> - \`W_q(x).view(B, T, h, d // h)\`: 모든 head의 query를 한꺼번에 만든 다음, 숫자 \`d\`개로 된 각 행을 짧은 행 \`h\`개로 잘라 head마다 하나씩 줍니다. \`//\`는 나머지를 버리는 나눗셈입니다. 숫자 512개를 head 8개로 나누면 짧은 행마다 64개입니다.
+> - \`q.transpose(1, 2)\`: token 축과 head 축을 맞바꿉니다. 이제 shape는 \`(B, h, T, d // h)\`입니다. head마다 token별로 행이 하나씩 있는 작은 표를 따로 가집니다.
+> - \`F.scaled_dot_product_attention\`: score, scaling, mask, softmax, 섞기를 한 번에 처리하며, 모든 head를 나란히 계산합니다. \`F\`는 \`torch.nn.functional\`이고, \`is_causal=True\`는 causal mask를 적용합니다.
+> - \`o.transpose(1, 2).reshape(B, T, d)\`: 축을 원래대로 되돌리고, 각 token의 짧은 행 \`h\`개를 긴 행 하나로 이어 붙입니다. $\\operatorname{Concat}$에 해당합니다.
+> - \`o = W_o(o)\`: head들을 섞는 마지막 학습 행렬 $W_O$를 곱합니다.
 
 \`transpose\`는 \`h\`를 batch 축 옆으로 옮겨 각 head가 독립적으로 attention을 하게 합니다. 곧바로 \`.view(B, h, T, d // h)\`를 호출하면 shape는 맞지만 token과 feature가 뒤섞입니다.
 
@@ -3585,6 +3806,8 @@ attention의 $4d^2$와 비교해 보세요. 고전적인 block에서는 paramete
 
 2017년의 transformer는 덧셈 *뒤에* 정규화했습니다. 즉 $\\text{Norm}(x + f(x))$입니다. 이후의 언어 모델은 대부분 위의 수식처럼 각 sublayer의 *입력*을 정규화합니다. pre-norm에서는 벨트 자체를 block 사이에서 정규화하지 않으므로 gradient의 직접 경로가 그대로 유지되고, 깊은 모델을 training하기가 더 쉬워집니다.
 
+코드로 쓰면 pre-norm block은 두 줄입니다.
+
 \`\`\`python
 class Block(nn.Module):
     def forward(self, x):
@@ -3592,6 +3815,14 @@ class Block(nn.Module):
         x = x + self.ffn(self.norm2(x))
         return x
 \`\`\`
+
+> **한 줄씩 보면.**
+>
+> - \`class Block(nn.Module)\`: 학습되는 layer 네 개, \`self.norm1\`, \`self.attn\`, \`self.norm2\`, \`self.ffn\`을 가진 부품입니다. 이 layer들은 여기에 나오지 않은 부분에서 한 번만 만듭니다.
+> - \`self.attn(self.norm1(x))\`: 안쪽부터 읽습니다. 먼저 \`x\`를 정규화하고, 그다음 attention으로 token들이 서로를 읽게 합니다.
+> - \`x = x + self.attn(self.norm1(x))\`: 결과가 원래 값을 대신하는 것이 아니라 \`x\`에 *더해집니다*. 앞에서 본 컨베이어 벨트입니다.
+> - \`x = x + self.ffn(self.norm2(x))\`: 같은 방식이며, 이번에는 token마다 따로 계산하는 FFN입니다.
+> - \`return x\`: shape는 처음과 똑같이 \`(B, T, d)\`입니다. 그래서 block을 여러 개 쌓을 수 있습니다.
 
 <details><summary>풀어 보기: d = 1024이고, 4x로 확장하는 고전적인 FFN을 쓰며, bias가 없습니다. norm을 제외하면 block 하나의 parameter는 몇 개입니까?</summary>
 
@@ -3678,12 +3909,22 @@ $$
 ## 누구나 한 번은 겪는 off-by-one
 
 \`\`\`python
-logits = model(tokens)            # (B, T, vocab)
+logits = model(tokens)
+guesses = logits[:, :-1]
+answers = tokens[:, 1:]
 loss = F.cross_entropy(
-    logits[:, :-1].reshape(-1, vocab),   # predictions made at positions 0..T-2
-    tokens[:, 1:].reshape(-1),           # the tokens that followed
+    guesses.reshape(-1, vocab),
+    answers.reshape(-1),
 )
 \`\`\`
+
+> **한 줄씩 보면.**
+>
+> - \`logits = model(tokens)\`: 모든 position에서 vocabulary의 단어마다 score가 하나씩 나옵니다. \`(B, T, vocab)\`
+> - \`logits[:, :-1]\`: 모든 sequence에서 마지막을 뺀 모든 position입니다. 마지막 token 뒤에는 아무것도 없으므로 그 예측은 채점할 수 없습니다.
+> - \`tokens[:, 1:]\`: 모든 sequence에서 첫 번째를 뺀 모든 token입니다. 이제 각 예측이 실제로 다음에 온 token과 짝을 이룹니다.
+> - \`guesses.reshape(-1, vocab)\`: 모든 sequence를 이어 하나의 긴 예측 목록으로 만듭니다. \`-1\`은 "이 길이는 알아서 계산하라"는 뜻입니다.
+> - \`F.cross_entropy\`: softmax를 적용하고, 정답마다 $-\\log p$를 구해 평균을 냅니다.
 
 shift를 잊으면 모델은 지금 보고 있는 바로 그 token을 예측하게 됩니다. loss는 금세 0 근처로 떨어지지만 모델은 쓸모 있는 것을 전혀 배우지 못합니다. **지나치게 좋은 loss는 이상 증상입니다.** causal mask가 빠졌을 때도 같은 증상이 나타납니다.
 
@@ -4190,21 +4431,35 @@ $$
 > - 예: $\\phi = 90°$이면 쌍 $(x_1, x_2)$는 $(-x_2, x_1)$이 됩니다.
 
 \`\`\`python
-def rope_cache(T, d_head, base=10000.0, start=0):
-    inv_freq = base ** (-torch.arange(0, d_head, 2).float() / d_head)  # (d_head/2,)
-    pos = torch.arange(start, start + T).float()
-    angles = torch.outer(pos, inv_freq)                                # (T, d_head/2)
+def rope_cache(T, d_head,
+               base=10000.0, start=0):
+    i = torch.arange(0, d_head, 2).float()
+    speed = base ** (-i / d_head)
+    pos = torch.arange(T).float() + start
+    angles = torch.outer(pos, speed)
     return angles.cos(), angles.sin()
 
 def apply_rope(x, cos, sin):
-    # x: (B, h, T, d_head)
     x1, x2 = x[..., 0::2], x[..., 1::2]
-    out = torch.stack((x1 * cos - x2 * sin,
-                       x1 * sin + x2 * cos), dim=-1)
+    y1 = x1 * cos - x2 * sin
+    y2 = x1 * sin + x2 * cos
+    out = torch.stack((y1, y2), dim=-1)
     return out.flatten(-2)
 
-q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)   # not v
+q = apply_rope(q, cos, sin)
+k = apply_rope(k, cos, sin)
 \`\`\`
+
+> **한 줄씩 보면.** 첫 번째 함수는 모든 각도를 한 번만 계산해 두고, 두 번째 함수는 벡터를 돌립니다.
+>
+> - \`torch.arange(0, d_head, 2)\`: 0, 2, 4처럼 이어지는 숫자이며 쌍마다 하나씩입니다.
+> - \`speed = base ** (-i / d_head)\`: 각 쌍의 속도 $\\theta_i$입니다. \`**\`는 거듭제곱입니다.
+> - \`pos = torch.arange(T).float() + start\`: token들의 position입니다. KV cache를 쓰면 새 token이 position 0에 있지 않으므로 \`start\`가 필요합니다.
+> - \`torch.outer(pos, speed)\`: 모든 position에 모든 속도를 곱합니다. 각도 표의 shape는 \`(T, d_head / 2)\`입니다.
+> - \`x1, x2 = x[..., 0::2], x[..., 1::2]\`: 각 행에서 숫자를 하나 걸러 하나씩, 첫 번째부터와 두 번째부터 고릅니다. 각 쌍의 숫자 두 개입니다. \`...\`는 나머지 모든 축을 뜻합니다.
+> - \`y1\`과 \`y2\`: 회전한 쌍이며 위의 수식과 똑같습니다.
+> - \`torch.stack((y1, y2), dim=-1)\`과 \`out.flatten(-2)\`: 각 쌍의 두 숫자를 다시 나란히 놓습니다. 행의 길이와 순서는 원래대로입니다.
+> - \`q = apply_rope(q, cos, sin)\`: \`q\`와 \`k\`는 돌리지만 \`v\`는 돌리지 않습니다. Position은 누구를 읽을지를 정할 뿐, 넘겨주는 내용을 바꾸면 안 됩니다.
 
 ## 적용하는 위치
 
@@ -4390,11 +4645,20 @@ DeltaNet 계열을 비롯한 이후의 여러 모델은 분모를 없애고 다�
 
 Softmax는 *날카롭습니다*. 지수 함수 덕분에 잘 맞는 항목 하나가 잘 맞지 않는 항목 천 개를 압도할 수 있습니다. 단순한 dot product는 그렇지 않습니다. 잘 맞지 않는 항목 천 개의 작은 score가 쌓이면 잘 맞는 항목 하나보다 커질 수 있습니다. Linear attention의 **recall**이 더 약한 주된 이유가 이것이며, 다음 lesson들에서 직접 확인할 수 있습니다.
 
+코드로 쓰면 괄호를 옮긴 모습은 이렇습니다.
+
 \`\`\`python
-# Bidirectional linear attention, no normalizer. q, k, v: (B, T, d)
-context = k.transpose(-2, -1) @ v    # (B, d, d): size does not depend on T
-out = q @ context                    # (B, T, d)
+# q, k, v: (B, T, d)
+context = k.transpose(-2, -1) @ v
+out = q @ context
 \`\`\`
+
+> **한 줄씩 보면.**
+>
+> - \`context = k.transpose(-2, -1) @ v\`: 이제 먼저 계산하는 괄호인 $K^\\top V$입니다. 글이 아무리 길어도 shape는 \`(B, d, d)\`입니다.
+> - \`out = q @ context\`: 모든 query가 이 작은 표 하나를 읽습니다. \`(B, T, d)\`
+>
+> 가장 단순한 형태입니다. 모든 token이 뒤에 오는 내용까지 글 전체를 읽고, weight의 합을 1로 맞추는 장치도 없습니다.
 
 <details><summary>풀어 보기: T = 10,000이고 d = 100입니다. 두 가지 괄호 순서의 곱셈 횟수를 세어 보세요.</summary>
 
@@ -4871,15 +5135,31 @@ Key를 만들기 *전에* 최근 token 몇 개를 섞어 줍니다(Qwen3-Next에
 ## 읽기 쉬운 참고 구현
 
 \`\`\`python
-def gated_delta_step(S, q, k, v, alpha, beta):
-    # S: (B, h, d_v, d_k);  q, k: (B, h, d_k);  v: (B, h, d_v);  alpha, beta: (B, h, 1, 1)
+def read(S, k):
+    return (S @ k[..., None])[..., 0]
+
+def outer(v, k):
+    return v[..., None] * k[..., None, :]
+
+def gated_delta_step(
+        S, q, k, v, alpha, beta):
     k = F.normalize(k, dim=-1)
     q = F.normalize(q, dim=-1)
-    old = torch.einsum("bhvk,bhk->bhv", S, k)              # read before writing
-    S = alpha * (S - beta * torch.einsum("bhv,bhk->bhvk", old, k))
-    S = S + beta * torch.einsum("bhv,bhk->bhvk", v, k)
-    return S, torch.einsum("bhvk,bhk->bhv", S, q)
+    old = read(S, k)
+    S = S - beta * outer(old, k)
+    S = alpha * S + beta * outer(v, k)
+    return S, read(S, q)
 \`\`\`
+
+> **한 줄씩 보면.** Token 하나를 모든 head에서 한꺼번에 처리합니다. State \`S\`의 shape는 \`(B, h, d_v, d_k)\`입니다. \`q\`와 \`k\`는 \`(B, h, d_k)\`, \`v\`는 \`(B, h, d_v)\`이고, \`alpha\`와 \`beta\`에는 head마다 숫자가 하나씩 있습니다. \`(B, h, 1, 1)\`
+>
+> - \`(S @ k[..., None])[..., 0]\`: 곱 $Sk$이며, memory에 key의 value를 묻는 것입니다. \`[..., None]\`은 행렬 곱에 맞게 key를 열로 세우고, \`[..., 0]\`은 답을 다시 평범한 목록으로 되돌립니다.
+> - \`v[..., None] * k[..., None, :]\`: outer product $vk^\\top$입니다. \`v\`의 모든 숫자와 \`k\`의 모든 숫자를 곱한 표입니다.
+> - \`F.normalize(k, dim=-1)\`: 모든 key의 길이를 1로 맞춥니다. 그래야 지울 때 이전 value만 정확히 없어집니다.
+> - \`old = read(S, k)\`: 지금 memory가 이 key에 대해 내놓는 답입니다. 무엇이든 쓰기 전에 읽어야 합니다.
+> - \`S = S - beta * outer(old, k)\`: $\\beta$가 정한 만큼 이전 value를 지웁니다.
+> - \`S = alpha * S + beta * outer(v, k)\`: memory 전체를 $\\alpha$만큼 약하게 한 다음 새 value를 씁니다.
+> - \`read(S, q)\`: 갱신한 memory가 query에 내놓는 답이 출력입니다.
 
 Erase는 **outer product**를 사용하며 $d_k \\times d_k$ 행렬인 $I - \\beta k k^\\top$를 만들지 않는다는 점에 주목하세요. 덕분에 한 단계의 비용이 head당 $O(d_v d_k)$로 유지됩니다. 단순하게 행렬 곱을 하면 $O(d_v d_k^2)$가 듭니다.
 
@@ -4966,14 +5246,27 @@ $KK^\\top$는 $T \\times T$ 행렬이므로 그대로 쓰면 quadratic 비용이
 
 Scalar와 행렬은 곱하는 순서를 바꿔도 되므로 gate들을 누적 곱으로 묶어 밖으로 꺼낼 수 있습니다. 그러면 triangular system 안의 dot product는 이 누적 곱들의 비율만큼 scale이 조정됩니다. 알고리즘의 구조는 바뀌지 않으며, 논문은 DeltaNet과 사실상 같은 throughput을 보고합니다.
 
+코드로 쓰면 chunk 하나는 이렇습니다.
+
 \`\`\`python
-# alpha = 1, one chunk, S0 given. K: (C, d_k), V: (C, d_v), beta: (C,), S0: (d_v, d_k)
-G = K @ K.T                                          # (C, C)
-A = torch.eye(C) + beta[:, None] * G.tril(-1)        # lower-triangular
-rhs = beta[:, None] * (V - K @ S0.T)                 # (C, d_v)
-U = torch.linalg.solve_triangular(A, rhs, upper=False)
-S1 = S0 + U.T @ K                                    # same as the token-by-token loop
+G = K @ K.T
+b = beta[:, None]
+A = torch.eye(C) + b * G.tril(-1)
+rhs = b * (V - K @ S0.T)
+U = torch.linalg.solve_triangular(
+    A, rhs, upper=False
+)
+S1 = S0 + U.T @ K
 \`\`\`
+
+> **한 줄씩 보면.** $\\alpha = 1$일 때 token \`C\`개로 된 chunk 하나입니다. \`K\`의 shape는 \`(C, d_k)\`, \`V\`는 \`(C, d_v)\`이고, \`beta\`는 숫자 \`C\`개의 목록이며, chunk 이전의 state \`S0\`는 \`(d_v, d_k)\`입니다.
+>
+> - \`G = K @ K.T\`: 모든 key끼리의 곱이며 shape는 \`(C, C)\`입니다. 한 번의 쓰기가 다른 쓰기를 얼마나 방해하는지 알려 줍니다.
+> - \`b = beta[:, None]\`: 목록을 열로 세워서 $t$번째 행에 자기 $\\beta_t$가 곱해지게 합니다.
+> - \`A = torch.eye(C) + b * G.tril(-1)\`: \`eye\`는 대각선이 1인 단위 행렬입니다. \`tril(-1)\`은 대각선 아래만 남기므로 각 token은 앞에서 쓴 것만 봅니다.
+> - \`rhs = b * (V - K @ S0.T)\`: 이전 state만 안다면 각 token이 쓰게 될 값입니다.
+> - \`torch.linalg.solve_triangular\`: $AU = \\text{rhs}$가 되는 $U$를 찾습니다. \`upper=False\`는 $A$가 대각선 아래쪽에 채워져 있다는 뜻입니다. $U$의 $t$번째 행이 $u_t$, 곧 token $t$가 실제로 쓰는 값입니다.
+> - \`S1 = S0 + U.T @ K\`: \`C\`번의 쓰기를 한꺼번에 더합니다. 결과는 token마다 loop를 돌린 것과 같습니다.
 
 <details><summary>풀어 보기: T = 4,096이고 C = 64입니다. 순차 단계는 몇 개이고, 각 triangular system의 크기는 얼마일까요?</summary>
 
@@ -5022,14 +5315,25 @@ Core에 layer가 $L$개 있고 $R$번 실행된다면 다음과 같습니다.
 
 공유는 **parameter**를 줄이지만 **계산량**은 줄이지 않습니다. 이 주제에서 가장 흔한 오해입니다.
 
+핵심을 코드로 쓰면 이렇습니다.
+
 \`\`\`python
 class Looped(nn.Module):
     def forward(self, tokens, R):
-        h = self.prelude(self.embed(tokens))
-        for _ in range(R):          # the same module every time
+        h = self.embed(tokens)
+        h = self.prelude(h)
+        for _ in range(R):
             h = self.core(h)
         return self.head(self.norm(h))
 \`\`\`
+
+> **한 줄씩 보면.**
+>
+> - \`h = self.embed(tokens)\`: 각 token 번호를 벡터로 바꿉니다.
+> - \`h = self.prelude(h)\`: 한 번만 실행하는 평범한 layer 몇 개입니다.
+> - \`for _ in range(R)\`: 다음 줄을 \`R\`번 반복합니다. \`_\`는 쓸 일이 없는 횟수 변수입니다.
+> - \`h = self.core(h)\`: 출력이 다시 입력으로 들어갑니다. 매번 같은 weights를 쓰는 같은 module입니다. 평범한 모델이라면 매번 새로운 layer를 씁니다.
+> - \`self.head(self.norm(h))\`: 마지막으로 정규화한 다음, vocabulary의 단어마다 score를 냅니다.
 
 ## 짧은 역사
 
@@ -5198,13 +5502,21 @@ Backpropagation에는 모든 loop에 있는 모든 layer의 activation이 필요
 
 \`\`\`python
 h = h0
-with torch.no_grad():                # early loops: forward only
+with torch.no_grad():
     for _ in range(R - k):
         h = core(h, e)
-for _ in range(k):                   # last k loops: with gradients
+for _ in range(k):
     h = core(h, e)
 loss = F.cross_entropy(head(h), target)
 \`\`\`
+
+> **한 줄씩 보면.**
+>
+> - \`h = h0\`: 시작 state입니다. \`e\`는 prelude의 출력이며 모든 loop가 이것을 다시 봅니다.
+> - \`with torch.no_grad()\`: 아래에 들여 쓴 부분은 forward만 계산합니다. PyTorch가 activation을 저장하지 않으므로 메모리가 더 들지 않고 gradient도 나오지 않습니다.
+> - \`for _ in range(R - k)\`: 앞쪽 loop입니다.
+> - \`for _ in range(k)\`: 마지막 \`k\`번의 loop입니다. 같은 \`core\`이지만 이제는 되돌아갈 때 쓸 값을 모두 저장합니다.
+> - \`F.cross_entropy(head(h), target)\`: 마지막 예측을 정답과 비교합니다. Gradient는 loop \`k\`번을 거슬러 올라가고 거기서 멈춥니다.
 
 Huginn은 loop를 평균 32번 돌면서 $k = 8$을 사용합니다. 앞쪽 loop가 $h$를 통해 주는 영향을 무시하므로 gradient에는 편향이 있습니다. 하지만 weights를 공유하므로 마지막 $k$번의 사용에서 여전히 training 신호를 받습니다.
 
@@ -5256,17 +5568,30 @@ Looping의 큰 기대 중 하나는 **adaptive compute**입니다. 쉬운 token�
 - **학습된 halting**: 작은 head가 멈출 확률을 출력합니다. Universal Transformer는 Adaptive Computation Time을 사용해 이를 token별로 수행합니다.
 - **Convergence**: 한 loop에서 다음 loop로 갈 때 출력이 거의 바뀌지 않으면 멈춥니다. 예를 들어 연속한 두 예측 사이의 KL divergence가 threshold보다 작을 때입니다.
 
+Convergence 규칙을 코드로 쓰면 이렇습니다.
+
 \`\`\`python
 prev = None
 for r in range(max_loops):
     h = core(h, e)
     logp = head(h).log_softmax(-1)
     if prev is not None:
-        kl = (logp.exp() * (logp - prev)).sum(-1)   # KL(current || previous)
+        ratio = logp - prev
+        kl = (logp.exp() * ratio).sum(-1)
         if (kl < tol).all():
             break
     prev = logp
 \`\`\`
+
+> **한 줄씩 보면.**
+>
+> - \`prev = None\`: 아직 비교할 이전 예측이 없습니다.
+> - \`logp = head(h).log_softmax(-1)\`: 이번 loop를 마친 뒤의 예측이며, 각 확률의 로그값입니다.
+> - \`ratio = logp - prev\`: 지난 loop 이후 각 확률이 얼마나 바뀌었는지입니다. 로그끼리 빼면 비율의 로그가 됩니다.
+> - \`kl = (logp.exp() * ratio).sum(-1)\`: KL divergence입니다. \`exp\`로 로그를 다시 확률로 바꾸고, 그 확률로 변화에 가중치를 줍니다. 두 예측이 같으면 0입니다.
+> - \`if (kl < tol).all()\`: batch의 모든 token에서 변화가 한계값 \`tol\`보다 작으면 참입니다.
+> - \`break\`: loop를 일찍 끝냅니다.
+> - \`prev = logp\`: 다음 loop에서 비교하려고 이번 예측을 기억합니다.
 
 안정된 답이 곧 옳은 답은 아닙니다. Convergence 규칙은 loop를 더 돌아도 도움이 되지 않는다는 것을 알려 줄 뿐, 결과가 옳다고 알려 주지는 않습니다.
 
@@ -5436,18 +5761,33 @@ $$
 
 전개하면 항이 네 개 나옵니다. $z_w = 0$이면 그중 두 개가 사라지는데, 실행 시점의 입력과 $z_w$에 모두 의존하는 유일한 항도 여기에 포함됩니다. 그래서 **weight는 symmetric, activation은 affine**으로 하는 경우가 많습니다.
 
+양방향을 코드로 쓰면 이렇습니다.
+
 \`\`\`python
 def quantize_affine(x, bits=8):
-    lo, hi = x.min().clamp(max=0), x.max().clamp(min=0)   # range must contain 0
+    lo = x.min().clamp(max=0)
+    hi = x.max().clamp(min=0)
     qmax = 2 ** bits - 1
     s = (hi - lo).clamp(min=1e-8) / qmax
     z = torch.round(-lo / s)
-    q = torch.clamp(torch.round(x / s) + z, 0, qmax)
+    q = torch.round(x / s) + z
+    q = q.clamp(0, qmax)
     return q.to(torch.uint8), s, z
 
 def dequantize(q, s, z):
     return (q.float() - z) * s
 \`\`\`
+
+> **한 줄씩 보면.**
+>
+> - \`lo = x.min().clamp(max=0)\`: 가장 작은 값이지만 0보다 커지지는 않습니다. \`hi\`는 가장 큰 값이지만 0보다 작아지지 않습니다. 그래서 범위에는 언제나 0이 들어갑니다.
+> - \`qmax = 2 ** bits - 1\`: 가장 큰 정수이며 8 bits이면 255입니다.
+> - \`s = (hi - lo).clamp(min=1e-8) / qmax\`: step size입니다. 범위를 step의 개수로 나눈 값입니다. 모든 값이 0일 때 step이 0이 되지 않도록 \`clamp\`가 막아 줍니다.
+> - \`z = torch.round(-lo / s)\`: zero-point, 곧 0을 나타내는 정수입니다.
+> - \`q = torch.round(x / s) + z\`: 값이 0에서 몇 step 떨어져 있는지 구하고 zero-point만큼 옮깁니다.
+> - \`q = q.clamp(0, qmax)\`: 범위를 벗어난 정수를 가장자리로 되돌립니다.
+> - \`q.to(torch.uint8)\`: 값마다 byte 하나로 저장합니다.
+> - \`(q.float() - z) * s\`: 되돌리는 길입니다. 옮긴 만큼 빼고 step size를 곱합니다.
 
 dequantize할 때는 빼기 *전에* float로 변환해야 합니다. \`uint8\`에서는 $3 - 5$가 한 바퀴 돌아 254가 됩니다.
 
@@ -5533,9 +5873,17 @@ forward pass에서 quantization을 흉내 내어, 모델이 quantization을 견�
 
 \`\`\`python
 def fake_quant(x, s, qmax):
-    x_hat = torch.clamp(torch.round(x / s), -qmax, qmax) * s
-    return x + (x_hat - x).detach()   # forward: x_hat    backward: identity
+    q = torch.round(x / s)
+    x_hat = q.clamp(-qmax, qmax) * s
+    return x + (x_hat - x).detach()
 \`\`\`
+
+> **한 줄씩 보면.**
+>
+> - \`q = torch.round(x / s)\`: 격자에서 가장 가까운 step입니다.
+> - \`x_hat = q.clamp(-qmax, qmax) * s\`: 범위를 벗어난 값을 자르고 곧바로 실수로 되돌립니다. \`x_hat\`은 반올림 오차가 들어간 \`x\`입니다.
+> - \`(x_hat - x).detach()\`: 반올림 오차를 고정된 숫자로 취급합니다. \`detach\`가 이것을 gradient에게 숨깁니다.
+> - \`return x + (x_hat - x).detach()\`: forward에서는 정확히 \`x_hat\`입니다. backward에서는 앞에 있는 \`x\`만 계산에 들어가므로, gradient는 반올림이 없었던 것처럼 지나갑니다.
 
 이 단순한 버전은 clipping된 값에도 gradient를 전달합니다. 더 세심한 버전은 그런 값의 gradient를 0으로 둡니다.
 
@@ -5665,7 +6013,7 @@ config = {
 다음 질문을 순서대로 해 보세요.
 
 1. **얼마나 큽니까?** width 2,048인 layer가 48개입니다.
-2. **무엇이 token을 섞습니까?** \`full_attention_interval: 4\`는 네 번째 layer마다 full attention이라는 뜻입니다. 나머지 세 개는 linear이며, 여기서는 Gated DeltaNet입니다.
+2. **무엇이 token을 섞습니까?** \`full_attention_interval: 4\`는 네 번째 layer마다 full attention이라는 뜻입니다. 나머지 세 개는 linear이며, 여기서는 Gated DeltaNet입니다. \`linear_\`로 시작하는 줄이 이 layer들을 설명합니다. 크기가 각각 128인 key head 16개와 value head 32개, 그리고 token 4개에 걸친 짧은 convolution입니다.
 3. **cache는 얼마나 큽니까?** 크기 256인 KV head가 2개이고, attention layer에만 있습니다.
 4. **position을 어떻게 압니까?** base가 $10^7$인 RoPE를 각 head의 4분의 1, 즉 256개 dimension 중 64개에 적용합니다.
 5. **무엇이 feature를 섞습니까?** mixture of experts이며, token마다 512개 expert 중 10개가 활성화됩니다.
@@ -5922,7 +6270,7 @@ parameter가 12B(120억)개인 모델에 쓸 수 있는 메모리가 16 GB이고
 자신 없는 질문이 있으면 해당 lesson으로 돌아가 lab을 다시 써 보세요. 각 module의 연습 페이지는 매번 새로운 숫자를 냅니다.
 `});function nn(e,t){let n=e.match(/(m\d+)\.md$/)[1],[r,...i]=t.split(/^=== /m),[a,...o]=r.trim().split(`
 `),s=i.map(e=>{let t=e.indexOf(`
-`),[n,r,i]=e.slice(0,t).split(`|`).map(e=>e.trim());return{id:n,title:r,minutes:Number(i),body:e.slice(t+1).trim()}});return{id:n,n:Number(n.slice(1)),title:a.replace(/^# /,``),blurb:o.join(` `).trim(),lessons:s}}var rn=Object.entries(en).map(([e,t])=>function(e,t){let n=()=>ue()===`ko`?t:e;return{id:e.id,n:e.n,get title(){return n().title},get blurb(){return n().blurb},lessons:e.lessons.map((e,t)=>({id:e.id,minutes:e.minutes,get title(){return n().lessons[t].title},get body(){return n().lessons[t].body}}))}}(nn(e,t),nn(e,tn[e.replace(`/content/`,`/content/ko/`)]))).sort((e,t)=>e.n-t.n),an=vt,on=e=>new Map(Object.values(e).flat().map(e=>[e.id,e])),[sn,cn]=[on(an),on(Et)],ln=e=>(ue()===`ko`?cn:sn).get(e),un=new Map(rn.flatMap(e=>e.lessons.map(t=>[t.id,{lesson:t,module:e}]))),dn=rn.map(e=>e.id),fn={id:`midterm`,get title(){return k(`Midterm exam`,`중간시험`)},modules:dn.slice(0,4),mix:{concept:2,numeric:2,code:1},pass:.75,minutes:45},pn={id:`final`,get title(){return k(`Final exam`,`기말시험`)},modules:dn,mix:{concept:2,numeric:2,code:1},pass:.75,minutes:90},mn=e=>({id:`quiz-${e.id}`,get title(){return k(`Module ${e.n} quiz: ${e.title}`,`모듈 ${e.n} 퀴즈: ${e.title}`)},modules:[e.id],mix:{concept:6,numeric:3,code:3},pass:.8}),hn=new Map([...rn.map(mn),fn,pn].map(e=>[e.id,e]));function gn(e,t){return t.n===1?!0:ve(e,`quiz-m${t.n-1}`)?t.n!==5||ve(e,`midterm`):!1}function _n(e,t){if(t===`midterm`)return rn.slice(0,4).every(t=>ve(e,`quiz-${t.id}`));if(t===`final`)return ve(e,`midterm`)&&rn.every(t=>ve(e,`quiz-${t.id}`));let n=rn.find(e=>`quiz-${e.id}`===t);return!!n&&gn(e,n)}var vn=e=>e.modules.length*(e.mix.concept+e.mix.numeric+e.mix.code),yn=`coursework-place`,bn={top:0,n:-1,share:0},xn=[()=>sessionStorage,()=>localStorage];function Sn(){for(let e of xn)try{let{route:t,spot:n}=JSON.parse(e().getItem(yn));if(t.page===`home`||t.page===`certificate`||(t.page===`lesson`?un.has(t.id):t.page===`practice`?rn.some(e=>e.id===t.id):t.page===`assess`&&hn.has(t.id)))return{route:t,spot:n&&[n.top,n.n,n.share].every(Number.isFinite)?n:bn}}catch{}return{route:{page:`home`},spot:bn}}var Cn=e=>[...e.querySelectorAll(`article.lesson > h1, article.lesson > .prose > *, article.lesson .lab`)];function wn(e,{top:t,n,share:r}){let i=t>0?Cn(e)[n]?.getBoundingClientRect():void 0;e.scrollTo(0,i?e.scrollTop+i.top-e.getBoundingClientRect().top+r*i.height:t)}var Tn={cdot:` times `,times:` by `,top:` transpose `,dots:` and so on `,ldots:` and so on `,ln:` natural log of `,log:` log `,to:` to `,infty:` infinity `,approx:` is about `,cos:` cosine of `,sin:` sine of `,sum:` the sum of `,in:` in `,propto:` is proportional to `,pm:` plus or minus `,max:` max `,min:` min `,ge:` is at least `,le:` is at most `,geq:` is at least `,leq:` is at most `,neq:` is not equal to `,exp:` exp `,partial:` partial `,varepsilon:` epsilon `,langle:` `,rangle:` `,lVert:` the norm of `,rVert:` `,quad:` `,qquad:` `,left:` `,right:` `,odot:` element-wise times `,prod:` the product of `,nabla:` the gradient `,Rightarrow:` therefore `,leftarrow:` becomes `,rightarrow:` to `,lceil:` the ceiling of `,rceil:` `,mid:` given `},En=e=>e.replace(/([A-Za-z])(?=[A-Za-z])/g,`$1 `);function er(e){let t=e.replace(/\{,\}/g,``).replace(/\\[,;:! ]/g,` `).replace(/\\%/g,` percent `).replace(/\\\|/g,` `),n=[],r=e=>` @${n.push(e)-1}@ `;t=t.replace(/\\(?:text|operatorname|mathrm)\{([^{}]*)\}/g,(e,t)=>r(t)),t=t.replace(/\\math(?:bb|cal|bf)\{([^{}]*)\}/g,`$1`).replace(/\\hat\{?([A-Za-z])\}?/g,(e,t)=>`${r(t)}${r(`hat`)}`),t=t.replace(/\^\{?\s*(?:T|\\top)\s*\}?(?![A-Za-z])/g,()=>r(`transpose`)),t=t.replace(/\\[bB]igg?[lr]?(?![A-Za-z])/g,` `),t=t.replace(/\\[td]?frac(\d)(\d)/g,`\\frac{$1}{$2}`).replace(/\\frac\{1\}\{2\}/g,()=>r(`one half`)).replace(/\^\{?\*\}?/g,()=>r(`star`)),t=t.replace(/_\{?head\}?/g,()=>r(`head`));for(let e=0;e<4;e++)t=t.replace(/\\[td]?frac\{([^{}]*)\}\{([^{}]*)\}/g,(e,t,n)=>`(${t})${r(`over`)}(${n})`).replace(/\\sqrt\{([^{}]*)\}/g,(e,t)=>`${r(`the square root of`)}${t} `).replace(/\^\{([^{}]*)\}/g,(e,t)=>`${r(`to the`)}${t} `).replace(/_\{([^{}]*)\}/g,` $1 `);return t=t.replace(/\^2/g,()=>r(`squared`)).replace(/\^(\S)/g,(e,t)=>`${r(`to the`)}${t} `),t=t.replace(/\\([A-Za-z]+)/g,(e,t)=>r((Tn[t]??t).trim())),t=t.replace(/=/g,()=>r(`equals`)).replace(/\+/g,()=>r(`plus`)).replace(/-/g,()=>r(`minus`)).replace(/\//g,()=>r(`over`)).replace(/>/g,()=>r(`is greater than`)).replace(/</g,()=>r(`is less than`)).replace(/°/g,()=>r(`degrees`)).replace(/'/g,()=>r(`prime`)),t=En(t.replace(/[_{}\\^&|]/g,` `).replace(/[()[\]]/g,` `)),nr(t.replace(/@\s*(\d+)\s*@/g,(e,t)=>n[Number(t)])).replace(/\s+/g,` `).replace(/ ([,.])/g,`$1`).trim()}var tr=[[/(\d),(?=\d{3}\b)/g,`$1`],[/e⁻?ˣ/g,`e to the x`],[/₀/g,` zero`],[/₁/g,` one`],[/₂/g,` two`],[/₄/g,` four`],[/ᵢ/g,` i`],[/²/g,` squared`],[/³/g,` cubed`],[/⁴/g,` to the fourth`],[/10⁹/g,`a billion`],[/⁹/g,` to the ninth`],[/⁰/g,` to the zero`],[/¹/g,` to the one`],[/ᵀ/g,` transpose`],[/√/g,` the square root of `],[/×/g,` by `],[/·/g,` times `],[/÷/g,` divided by `],[/→|←/g,` to `],[/≈/g,` is about `],[/∞/g,` infinity`],[/≤/g,` is at most `],[/≥/g,` is at least `],[/−(?=\s)/g,` minus `],[/−/g,` minus `],[/°/g,` degrees`],[/‖/g,` `],[/(\d)–(?=\d)/g,`$1 to `],[/–/g,`, `],[/…/g,`. `],[/α/g,` alpha `],[/β/g,` beta `],[/θ/g,` theta `],[/φ/g,` phi `],[/ε/g,` epsilon `],[/π/g,` pi `],[/(\w)_(?=\w)/g,`$1 `],[/ = /g,` equals `],[/[{}\\`*]/g,` `]],nr=e=>tr.reduce((e,[t,n])=>e.replace(t,n),e),rr=[[/\bRoPE\b/g,`rope`],[/\bDeltaNet\b/g,`Delta Net`],[/\bsoftmax\b/gi,`soft max`],[/\bKV\b/g,`K V`],[/\blogit(s?)\b/gi,`lodgit$1`],[/\bint(\d)/gi,`int $1`]],ir=e=>rr.reduce((e,[t,n])=>e.replace(t,n),nr(e)).replace(/\s+/g,` `).replace(/ ([,.;:!?])/g,`$1`).trim(),ar={owner:null,state:`idle`,error:``},or=new Set,sr=e=>{ar={...ar,...e},or.forEach(e=>e())},cr={get:()=>ar,subscribe:e=>(or.add(e),()=>{or.delete(e)})},lr=null,ur=null,dr=null,fr=[],pr=0,mr=0,hr=0,gr=1,_r=Promise.resolve(),vr=null;function yr(e){let t=_r.then(async()=>{let t=await(lr??=new Promise((e,t)=>{let n=new Worker(new URL(`paradee/paradee-worker.mjs`,document.baseURI),{type:`module`}),r=e=>{n.terminate(),lr=null,t(Error(e))};n.onerror=e=>r(e.message||`The voice could not start.`),n.onmessage=({data:t})=>t.op===`loaded`?e(n):r(t.message),n.postMessage({op:`load`,model:`v2g_v3`})})),n=++hr,r=[];await new Promise((i,a)=>{t.onerror=e=>{t.terminate(),lr=null,a(Error(e.message))},t.onmessage=({data:e})=>{e.id===n&&(e.op===`chunk`?r.push(e.samples):e.op===`done`?i():e.op===`error`&&a(Error(e.message)))},t.postMessage({op:`speak`,id:n,text:e,speed:gr})});let i=new Float32Array(r.reduce((e,t)=>e+t.length,0)),a=0;for(let e of r)i.set(e,a),a+=e.length;return i});return _r=t.catch(()=>void 0),t}var br=e=>`${gr}|${fr[e]?.text}`,xr=e=>vr?.key===br(e)?vr.audio:yr(fr[e].text),Sr=e=>{if(document.querySelectorAll(`.reading`).forEach(e=>e.classList.remove(`reading`)),!e)return;e.classList.add(`reading`);let t=e.getBoundingClientRect();(t.top<120||t.bottom>innerHeight-60)&&e.scrollIntoView({block:`center`,behavior:matchMedia(`(prefers-reduced-motion: reduce)`).matches?`auto`:`smooth`})},Cr=()=>{dr&&=(dr.onended=null,dr.stop(),null)};async function wr(e){let t=++mr;if(Cr(),e>=fr.length)return Tr();pr=e,Sr(fr[e].el);try{ar.state!==`playing`&&sr({state:`loading`});let n=await xr(e);if(t!==mr)return;let r=()=>{t===mr&&wr(e+1)};if(!n.length)return r();let i=ur.createBuffer(1,n.length,24e3);i.copyToChannel(n,0),(dr=new AudioBufferSourceNode(ur,{buffer:i})).connect(ur.destination),dr.onended=()=>setTimeout(r,180),dr.start(),sr({state:`playing`}),fr[e+1]&&(vr={key:br(e+1),audio:yr(fr[e+1].text)}).audio.catch(()=>{vr=null})}catch(e){t===mr&&(Tr(),sr({error:e instanceof Error?e.message.split(`
+`),[n,r,i]=e.slice(0,t).split(`|`).map(e=>e.trim());return{id:n,title:r,minutes:Number(i),body:e.slice(t+1).trim()}});return{id:n,n:Number(n.slice(1)),title:a.replace(/^# /,``),blurb:o.join(` `).trim(),lessons:s}}var rn=Object.entries(en).map(([e,t])=>function(e,t){let n=()=>ue()===`ko`?t:e;return{id:e.id,n:e.n,get title(){return n().title},get blurb(){return n().blurb},lessons:e.lessons.map((e,t)=>({id:e.id,minutes:e.minutes,get title(){return n().lessons[t].title},get body(){return n().lessons[t].body}}))}}(nn(e,t),nn(e,tn[e.replace(`/content/`,`/content/ko/`)]))).sort((e,t)=>e.n-t.n),an=vt,on=e=>new Map(Object.values(e).flat().map(e=>[e.id,e])),[sn,cn]=[on(an),on(Et)],ln=e=>(ue()===`ko`?cn:sn).get(e),un=new Map(rn.flatMap(e=>e.lessons.map(t=>[t.id,{lesson:t,module:e}]))),dn=rn.map(e=>e.id),fn={id:`midterm`,get title(){return k(`Midterm exam`,`중간시험`)},modules:dn.slice(0,4),mix:{concept:2,numeric:2,code:1},pass:.75,minutes:45},pn={id:`final`,get title(){return k(`Final exam`,`기말시험`)},modules:dn,mix:{concept:2,numeric:2,code:1},pass:.75,minutes:90},mn=e=>({id:`quiz-${e.id}`,get title(){return k(`Module ${e.n} quiz: ${e.title}`,`모듈 ${e.n} 퀴즈: ${e.title}`)},modules:[e.id],mix:{concept:6,numeric:3,code:3},pass:.8}),hn=new Map([...rn.map(mn),fn,pn].map(e=>[e.id,e]));function gn(e,t){return t.n===1?!0:ve(e,`quiz-m${t.n-1}`)?t.n!==5||ve(e,`midterm`):!1}function _n(e,t){if(t===`midterm`)return rn.slice(0,4).every(t=>ve(e,`quiz-${t.id}`));if(t===`final`)return ve(e,`midterm`)&&rn.every(t=>ve(e,`quiz-${t.id}`));let n=rn.find(e=>`quiz-${e.id}`===t);return!!n&&gn(e,n)}var vn=e=>e.modules.length*(e.mix.concept+e.mix.numeric+e.mix.code),yn=`coursework-place`,bn={top:0,n:-1,share:0},xn=[()=>sessionStorage,()=>localStorage];function Sn(){for(let e of xn)try{let{route:t,spot:n}=JSON.parse(e().getItem(yn));if(t.page===`home`||t.page===`certificate`||(t.page===`lesson`?un.has(t.id):t.page===`practice`?rn.some(e=>e.id===t.id):t.page===`assess`&&hn.has(t.id)))return{route:t,spot:n&&[n.top,n.n,n.share].every(Number.isFinite)?n:bn}}catch{}return{route:{page:`home`},spot:bn}}var Cn=e=>[...e.querySelectorAll(`article.lesson > h1, article.lesson > .prose > *, article.lesson .lab`)];function wn(e,{top:t,n,share:r}){let i=t>0?Cn(e)[n]?.getBoundingClientRect():void 0;e.scrollTo(0,i?e.scrollTop+i.top-e.getBoundingClientRect().top+r*i.height:t)}var Tn={cdot:` times `,times:` by `,top:` transpose `,dots:` and so on `,ldots:` and so on `,ln:` natural log of `,log:` log `,to:` to `,infty:` infinity `,approx:` is about `,cos:` cosine of `,sin:` sine of `,sum:` the sum of `,in:` in `,propto:` is proportional to `,pm:` plus or minus `,max:` max `,min:` min `,ge:` is at least `,le:` is at most `,geq:` is at least `,leq:` is at most `,neq:` is not equal to `,exp:` exp `,partial:` partial `,varepsilon:` epsilon `,langle:` `,rangle:` `,lVert:` the norm of `,rVert:` `,quad:` `,qquad:` `,left:` `,right:` `,odot:` element-wise times `,prod:` the product of `,nabla:` the gradient `,Rightarrow:` therefore `,leftarrow:` becomes `,rightarrow:` to `,lceil:` the ceiling of `,rceil:` `,mid:` given `},En=e=>e.replace(/([A-Za-z])(?=[A-Za-z])/g,`$1 `);function er(e){let t=e.replace(/\{,\}/g,``).replace(/\\[,;:! ]/g,` `).replace(/\\%/g,` percent `).replace(/\\\|/g,` `),n=[],r=e=>` @${n.push(e)-1}@ `;t=t.replace(/\\(?:text|operatorname|mathrm)\{([^{}]*)\}/g,(e,t)=>r(t)),t=t.replace(/\\math(?:bb|cal|bf)\{([^{}]*)\}/g,`$1`).replace(/\\hat\{?([A-Za-z])\}?/g,(e,t)=>`${r(t)}${r(`hat`)}`),t=t.replace(/\^\{?\s*(?:T|\\top)\s*\}?(?![A-Za-z])/g,()=>r(`transpose`)),t=t.replace(/\\[bB]igg?[lr]?(?![A-Za-z])/g,` `),t=t.replace(/\\[td]?frac(\d)(\d)/g,`\\frac{$1}{$2}`).replace(/\\frac\{1\}\{2\}/g,()=>r(`one half`)).replace(/\^\{?\*\}?/g,()=>r(`star`)),t=t.replace(/_\{?head\}?/g,()=>r(`head`));for(let e=0;e<4;e++)t=t.replace(/\\[td]?frac\{([^{}]*)\}\{([^{}]*)\}/g,(e,t,n)=>`(${t})${r(`over`)}(${n})`).replace(/\\sqrt\{([^{}]*)\}/g,(e,t)=>`${r(`the square root of`)}${t} `).replace(/\^\{([^{}]*)\}/g,(e,t)=>`${r(`to the`)}${t} `).replace(/_\{([^{}]*)\}/g,` $1 `);return t=t.replace(/\^2/g,()=>r(`squared`)).replace(/\^(\S)/g,(e,t)=>`${r(`to the`)}${t} `),t=t.replace(/\\([A-Za-z]+)/g,(e,t)=>r((Tn[t]??t).trim())),t=t.replace(/=/g,()=>r(`equals`)).replace(/\+/g,()=>r(`plus`)).replace(/-/g,()=>r(`minus`)).replace(/\//g,()=>r(`over`)).replace(/>/g,()=>r(`is greater than`)).replace(/</g,()=>r(`is less than`)).replace(/°/g,()=>r(`degrees`)).replace(/'/g,()=>r(`prime`)),t=En(t.replace(/[_{}\\^&|]/g,` `).replace(/[()[\]]/g,` `)),nr(t.replace(/@\s*(\d+)\s*@/g,(e,t)=>n[Number(t)])).replace(/\s+/g,` `).replace(/ ([,.])/g,`$1`).trim()}var tr=[[/(\d),(?=\d{3}\b)/g,`$1`],[/e⁻?ˣ/g,`e to the x`],[/₀/g,` zero`],[/₁/g,` one`],[/₂/g,` two`],[/₄/g,` four`],[/ᵢ/g,` i`],[/²/g,` squared`],[/³/g,` cubed`],[/⁴/g,` to the fourth`],[/10⁹/g,`a billion`],[/⁹/g,` to the ninth`],[/⁰/g,` to the zero`],[/¹/g,` to the one`],[/ᵀ/g,` transpose`],[/√/g,` the square root of `],[/×/g,` by `],[/·/g,` times `],[/÷/g,` divided by `],[/→|←/g,` to `],[/≈/g,` is about `],[/∞/g,` infinity`],[/≤/g,` is at most `],[/≥/g,` is at least `],[/−(?=\s)/g,` minus `],[/−/g,` minus `],[/°/g,` degrees`],[/‖/g,` `],[/(\d)–(?=\d)/g,`$1 to `],[/–/g,`, `],[/…/g,`. `],[/α/g,` alpha `],[/β/g,` beta `],[/θ/g,` theta `],[/φ/g,` phi `],[/ε/g,` epsilon `],[/π/g,` pi `],[/(\w)_(?=\w)/g,`$1 `],[/_/g,` underscore `],[/ = /g,` equals `],[/ == /g,` is equal to `],[/\*\*/g,` star star `],[/ @ /g,` times `],[/@/g,` the at sign `],[/ \/\/ /g,` divided by `],[/\/\//g,` a double slash `],[/\[\.\.\., /g,`[`],[/::/g,`, step `],[/[{}\\`*]/g,` `]],nr=e=>tr.reduce((e,[t,n])=>e.replace(t,n),e),rr=[[/\bRoPE\b/g,`rope`],[/\bDeltaNet\b/g,`Delta Net`],[/\bsoftmax\b/gi,`soft max`],[/\bKV\b/g,`K V`],[/\blogit(s?)\b/gi,`lodgit$1`],[/\bint(\d)/gi,`int $1`]],ir=e=>rr.reduce((e,[t,n])=>e.replace(t,n),nr(e)).replace(/\s+/g,` `).replace(/ ([,.;:!?])/g,`$1`).trim(),ar={owner:null,state:`idle`,error:``},or=new Set,sr=e=>{ar={...ar,...e},or.forEach(e=>e())},cr={get:()=>ar,subscribe:e=>(or.add(e),()=>{or.delete(e)})},lr=null,ur=null,dr=null,fr=[],pr=0,mr=0,hr=0,gr=1,_r=Promise.resolve(),vr=null;function yr(e){let t=_r.then(async()=>{let t=await(lr??=new Promise((e,t)=>{let n=new Worker(new URL(`paradee/paradee-worker.mjs`,document.baseURI),{type:`module`}),r=e=>{n.terminate(),lr=null,t(Error(e))};n.onerror=e=>r(e.message||`The voice could not start.`),n.onmessage=({data:t})=>t.op===`loaded`?e(n):r(t.message),n.postMessage({op:`load`,model:`v2g_v3`})})),n=++hr,r=[];await new Promise((i,a)=>{t.onerror=e=>{t.terminate(),lr=null,a(Error(e.message))},t.onmessage=({data:e})=>{e.id===n&&(e.op===`chunk`?r.push(e.samples):e.op===`done`?i():e.op===`error`&&a(Error(e.message)))},t.postMessage({op:`speak`,id:n,text:e,speed:gr})});let i=new Float32Array(r.reduce((e,t)=>e+t.length,0)),a=0;for(let e of r)i.set(e,a),a+=e.length;return i});return _r=t.catch(()=>void 0),t}var br=e=>`${gr}|${fr[e]?.text}`,xr=e=>vr?.key===br(e)?vr.audio:yr(fr[e].text),Sr=e=>{if(document.querySelectorAll(`.reading`).forEach(e=>e.classList.remove(`reading`)),!e)return;e.classList.add(`reading`);let t=e.getBoundingClientRect();(t.top<120||t.bottom>innerHeight-60)&&e.scrollIntoView({block:`center`,behavior:matchMedia(`(prefers-reduced-motion: reduce)`).matches?`auto`:`smooth`})},Cr=()=>{dr&&=(dr.onended=null,dr.stop(),null)};async function wr(e){let t=++mr;if(Cr(),e>=fr.length)return Tr();pr=e,Sr(fr[e].el);try{ar.state!==`playing`&&sr({state:`loading`});let n=await xr(e);if(t!==mr)return;let r=()=>{t===mr&&wr(e+1)};if(!n.length)return r();let i=ur.createBuffer(1,n.length,24e3);i.copyToChannel(n,0),(dr=new AudioBufferSourceNode(ur,{buffer:i})).connect(ur.destination),dr.onended=()=>setTimeout(r,180),dr.start(),sr({state:`playing`}),fr[e+1]&&(vr={key:br(e+1),audio:yr(fr[e+1].text)}).audio.catch(()=>{vr=null})}catch(e){t===mr&&(Tr(),sr({error:e instanceof Error?e.message.split(`
 `)[0]:String(e)}))}}function Tr(){mr++,Cr(),Sr(),fr=[],vr=null,ar.state!==`idle`&&sr({owner:null,state:`idle`})}function Er(){ur?.suspend(),sr({state:`paused`})}function ei(){ur?.resume(),sr({state:`playing`})}function ti(e){ur?.resume(),sr({state:`loading`}),wr(Math.max(0,pr+e))}var ni=e((e=>{var t=Symbol.for(`react.transitional.element`);function n(e,n,r){var i=null;if(r!==void 0&&(i=``+r),n.key!==void 0&&(i=``+n.key),`key`in n)for(var a in r={},n)a!==`key`&&(r[a]=n[a]);else r=n;return n=r.ref,{$$typeof:t,type:e,key:i,ref:n===void 0?null:n,props:r}}e.Fragment=Symbol.for(`react.fragment`),e.jsx=n,e.jsxs=n})),M=e(((e,t)=>{t.exports=ni()}))(),ri=[.8,1,1.2,1.5],ii=`coursework-rate`,ai=()=>{try{let e=Number(localStorage.getItem(ii));return ri.includes(e)?e:1}catch{return 1}};function oi({root:e,label:t}){let n=g.useSyncExternalStore(cr.subscribe,cr.get),r=g.useId(),[i,a]=g.useState(ai),o=n.owner===r;return g.useEffect(()=>()=>{cr.get().owner===r&&Tr()},[r]),ue()===`en`?M.jsxs(`div`,{className:o?`listen on`:`listen`,"data-silent":!0,role:`group`,"aria-label":`Read aloud`,children:[o?M.jsxs(M.Fragment,{children:[M.jsx(`button`,{type:`button`,onClick:n.state===`paused`?ei:Er,disabled:n.state===`loading`,children:n.state===`paused`?`Resume`:`Pause`}),M.jsx(`button`,{type:`button`,onClick:Tr,children:`Stop`}),M.jsx(`button`,{type:`button`,onClick:()=>ti(-1),children:`Back`}),M.jsx(`button`,{type:`button`,onClick:()=>ti(1),children:`Skip`}),M.jsxs(`label`,{children:[`Speed `,M.jsx(`select`,{value:i,onChange:e=>{let t=Number(e.target.value);a(t),function(e){gr=e,ar.state!==`idle`&&ti(0)}(t);try{localStorage.setItem(ii,String(t))}catch{}},children:ri.map(e=>M.jsxs(`option`,{value:e,children:[e,`×`]},e))})]})]}):M.jsx(`button`,{type:`button`,onClick:()=>e.current&&function(e,t,n){Tr(),gr=n,fr=function(e){let t=[];for(let n of e.querySelectorAll(`h1,h2,h3,h4,p,li,summary,legend .num,label.option,div.math,pre,table,section.lab`)){if(n.closest(`[data-silent]`))continue;let r=n.parentElement.closest(`section.lab,table,pre,li,label.option`);if(r&&e.contains(r)&&!(n.matches(`div.math,pre`)&&r.matches(`li`)))continue;let i=n.closest(`details:not([open])`),a;if(!i||n.matches(`summary`)&&n.parentElement===i){if(n.matches(`section.lab`))a=`Interactive lab: ${ir(n.querySelector(`h3`)?.textContent??``)}. ${ir(n.querySelector(`.lab-goal span`)?.textContent??``)} Try it on the screen.`;else if(n.matches(`table`))a=`There is a table on the screen.`;else if(n.matches(`pre`))a=`There is code on the screen.`;else if(n.matches(`div.math`))a=`There is a formula on the screen.`;else{let e=n.cloneNode(!0);e.querySelectorAll(`div.math,pre,table,.ans`).forEach(e=>e.remove()),e.querySelectorAll(`.katex`).forEach(e=>e.replaceWith(` ${er(e.querySelector(`annotation`)?.textContent??``)} `)),a=ir(e.textContent??``),n.matches(`.num`)&&(a=`Question ${a}`)}/[a-z0-9]/i.test(a)&&t.push({el:n,text:/[.!?:]$/.test(a)?a:`${a}.`})}}return t}(t);try{let e=navigator.audioSession;e&&(e.type=`playback`),ur??=new AudioContext}catch{sr({error:`This device cannot play audio.`});return}ur.resume(),sr({owner:e,error:``,state:`loading`}),wr(0)}(r,e.current,ai()),children:t}),!o&&n.error&&M.jsxs(`span`,{className:`small`,role:`alert`,children:[`Read-aloud did not work: `,n.error]})]}):null}var si=((e,t,n)=>(n=e==null?{}:o(i(e)),s(!e||!e.__esModule||!a.call(e,`default`)?h(n,`default`,{value:e,enumerable:!0}):n,e)))(e(((e,t)=>{var n=class{constructor(e){e.data===void 0&&(e.data={}),this.data=e.data,this.isMatchIgnored=!1}ignoreMatch(){this.isMatchIgnored=!0}};function r(e){return e.replace(/&/g,`&amp;`).replace(/</g,`&lt;`).replace(/>/g,`&gt;`).replace(/"/g,`&quot;`).replace(/'/g,`&#x27;`)}function i(e,...t){let n=Object.create(null);for(let t in e)n[t]=e[t];return t.forEach(function(e){for(let t in e)n[t]=e[t]}),n}function a(e){if(typeof e!=`object`||!e||Object.isFrozen(e))return e;Object.freeze(e);for(let t of Object.getOwnPropertyNames(e))a(e[t]);return e}var o=`</span>`,s=e=>!!e.scope,c=(e,{prefix:t})=>{if(e.startsWith(`language:`))return e.replace(`language:`,`language-`);if(e.includes(`.`)){let n=e.split(`.`);return[`${t}${n.shift()}`,...n.map((e,t)=>`${e}${`_`.repeat(t+1)}`)].join(` `)}return`${t}${e}`},l=class{constructor(e,t){this.buffer=``,this.classPrefix=t.classPrefix,e.walk(this)}addText(e){this.buffer+=r(e)}openNode(e){if(!s(e))return;let t=c(e.scope,{prefix:this.classPrefix});this.span(t)}closeNode(e){s(e)&&(this.buffer+=o)}value(){return this.buffer}span(e){this.buffer+=`<span class="${e}">`}},u=(e={})=>{let t={children:[]};return Object.assign(t,e),t},d=class e{constructor(){this.rootNode=u(),this.stack=[this.rootNode]}get top(){return this.stack[this.stack.length-1]}get root(){return this.rootNode}add(e){this.top.children.push(e)}openNode(e){let t=u({scope:e});this.add(t),this.stack.push(t)}closeNode(){if(this.stack.length>1)return this.stack.pop()}closeAllNodes(){for(;this.closeNode(););}toJSON(){return JSON.stringify(this.rootNode,null,4)}walk(e){return this.constructor._walk(e,this.rootNode)}static _walk(e,t){return typeof t==`string`?e.addText(t):t.children&&(e.openNode(t),t.children.forEach(t=>this._walk(e,t)),e.closeNode(t)),e}static _collapse(t){typeof t!=`string`&&t.children&&(t.children.every(e=>typeof e==`string`)?t.children=[t.children.join(``)]:t.children.forEach(t=>{e._collapse(t)}))}},f=class extends d{constructor(e){super(),this.options=e}addText(e){e!==``&&this.add(e)}startScope(e){this.openNode(e)}endScope(){this.closeNode()}__addSublanguage(e,t){let n=e.root;t&&(n.scope=`language:${t}`),this.add(n)}toHTML(){return new l(this,this.options).value()}finalize(){return this.closeAllNodes(),!0}};function p(e){return e?typeof e==`string`?e:e.source:null}function m(e){return _(`(?=`,e,`)`)}function h(e){return _(`(?:`,e,`)*`)}function g(e){return _(`(?:`,e,`)?`)}function _(...e){return e.map(e=>p(e)).join(``)}function v(...e){return`(`+(function(e){let t=e[e.length-1];return typeof t==`object`&&t.constructor===Object?(e.splice(e.length-1,1),t):{}}(e).capture?``:`?:`)+e.map(e=>p(e)).join(`|`)+`)`}function y(e){return RegExp(e.toString()+`|`).exec(``).length-1}var b=new RegExp(v(/\[(?:[^\\\]]|\\.)*\]/,/\(\?<(?![=!])[^>]+>/,/\(\?'[^']+'/,/\(\??/,/\\([1-9][0-9]*)/,/\\./));function x(e,{joinWith:t}){let n=0;return e.map(e=>{n+=1;let t=n,r=p(e),i=``;for(;r.length>0;){let e=b.exec(r);if(!e){i+=r;break}i+=r.substring(0,e.index),r=r.substring(e.index+e[0].length),e[0][0]===`\\`&&e[1]?i+=`\\`+String(Number(e[1])+t):(i+=e[0],(e[0]===`(`||/^\(\?[<']/.test(e[0]))&&n++)}return i}).map(e=>`(${e})`).join(t)}var S=/\b\B/,C=`[a-zA-Z]\\w*`,w=`[a-zA-Z_]\\w*`,T=`\\b\\d+(\\.\\d+)?`,E=`(-?)(\\b0[xX][a-fA-F0-9]+|(\\b\\d+(\\.\\d*)?|\\.\\d+)([eE][-+]?\\d+)?)`,ee=`\\b(0b[01]+)`,D=(e={})=>{let t=/^#![ ]*\//;return e.binary&&(e.begin=_(t,/.*\b/,e.binary,/\b.*/)),i({scope:`meta`,begin:t,end:/$/,relevance:0,"on:begin":(e,t)=>{e.index!==0&&t.ignoreMatch()}},e)},te={begin:`\\\\[\\s\\S]`,relevance:0},ne={scope:`string`,begin:`'`,end:`'`,illegal:`\\n`,contains:[te]},O={scope:`string`,begin:`"`,end:`"`,illegal:`\\n`,contains:[te]},re={begin:/\b(a|an|the|are|I'm|isn't|don't|doesn't|won't|but|just|should|pretty|simply|enough|gonna|going|wtf|so|such|will|you|your|they|like|more)\b/},ie=function(e,t,n={}){let r=i({scope:`comment`,begin:e,end:t,contains:[]},n);r.contains.push({scope:`doctag`,begin:`[ ]*(?=(TODO|FIXME|NOTE|BUG|OPTIMIZE|HACK|XXX):)`,end:/(TODO|FIXME|NOTE|BUG|OPTIMIZE|HACK|XXX):/,excludeBegin:!0,relevance:0});let a=v(`I`,`a`,`is`,`so`,`us`,`to`,`at`,`if`,`in`,`it`,`on`,/[A-Za-z]+['](d|ve|re|ll|t|s|n)/,/[A-Za-z]+[-][a-z]+/,/[A-Za-z][a-z]{2,}/);return r.contains.push({begin:_(/[ ]+/,`(`,a,/[.]?[:]?([.][ ]|[ ])/,`){3}`)}),r},ae=ie(`//`,`$`),oe=ie(`/\\*`,`\\*/`),se=ie(`#`,`$`),ce=Object.freeze({__proto__:null,APOS_STRING_MODE:ne,BACKSLASH_ESCAPE:te,BINARY_NUMBER_MODE:{scope:`number`,begin:ee,relevance:0},BINARY_NUMBER_RE:ee,COMMENT:ie,C_BLOCK_COMMENT_MODE:oe,C_LINE_COMMENT_MODE:ae,C_NUMBER_MODE:{scope:`number`,begin:E,relevance:0},C_NUMBER_RE:E,END_SAME_AS_BEGIN:function(e){return Object.assign(e,{"on:begin":(e,t)=>{t.data._beginMatch=e[1]},"on:end":(e,t)=>{t.data._beginMatch!==e[1]&&t.ignoreMatch()}})},HASH_COMMENT_MODE:se,IDENT_RE:C,MATCH_NOTHING_RE:S,METHOD_GUARD:{begin:`\\.\\s*[a-zA-Z_]\\w*`,relevance:0},NUMBER_MODE:{scope:`number`,begin:T,relevance:0},NUMBER_RE:T,PHRASAL_WORDS_MODE:re,QUOTE_STRING_MODE:O,REGEXP_MODE:{scope:`regexp`,begin:/\/(?=[^/\n]*\/)/,end:/\/[gimuy]*/,contains:[te,{begin:/\[/,end:/\]/,relevance:0,contains:[te]}]},RE_STARTERS_RE:`!|!=|!==|%|%=|&|&&|&=|\\*|\\*=|\\+|\\+=|,|-|-=|/=|/|:|;|<<|<<=|<=|<|===|==|=|>>>=|>>=|>=|>>>|>>|>|\\?|\\[|\\{|\\(|\\^|\\^=|\\||\\|=|\\|\\||~`,SHEBANG:D,TITLE_MODE:{scope:`title`,begin:C,relevance:0},UNDERSCORE_IDENT_RE:w,UNDERSCORE_TITLE_MODE:{scope:`title`,begin:w,relevance:0}});function le(e,t){e.input[e.index-1]===`.`&&t.ignoreMatch()}function ue(e,t){e.className!==void 0&&(e.scope=e.className,delete e.className)}function de(e,t){t&&e.beginKeywords&&(e.begin=`\\b(`+e.beginKeywords.split(` `).join(`|`)+`)(?!\\.)(?=\\b|\\s)`,e.__beforeBegin=le,e.keywords=e.keywords||e.beginKeywords,delete e.beginKeywords,e.relevance===void 0&&(e.relevance=0))}function k(e,t){Array.isArray(e.illegal)&&(e.illegal=v(...e.illegal))}function fe(e,t){if(e.match){if(e.begin||e.end)throw Error(`begin & end are not supported with match`);e.begin=e.match,delete e.match}}function pe(e,t){e.relevance===void 0&&(e.relevance=1)}var me=(e,t)=>{if(!e.beforeMatch)return;if(e.starts)throw Error(`beforeMatch cannot be used with starts`);let n=Object.assign({},e);Object.keys(e).forEach(t=>{delete e[t]}),e.keywords=n.keywords,e.begin=_(n.beforeMatch,m(n.begin)),e.starts={relevance:0,contains:[Object.assign(n,{endsParent:!0})]},e.relevance=0,delete n.beforeMatch},he=[`of`,`and`,`for`,`in`,`not`,`or`,`if`,`then`,`parent`,`list`,`value`],ge=`keyword`;function _e(e,t,n=ge){let r=Object.create(null);return typeof e==`string`?i(n,e.split(` `)):Array.isArray(e)?i(n,e):Object.keys(e).forEach(function(n){Object.assign(r,_e(e[n],t,n))}),r;function i(e,n){t&&(n=n.map(e=>e.toLowerCase())),n.forEach(function(t){let n=t.split(`|`);r[n[0]]=[e,function(e,t){return t?Number(t):+!function(e){return he.includes(e.toLowerCase())}(e)}(n[0],n[1])]})}}var ve={},A=e=>{console.error(e)},ye=(e,...t)=>{console.log(`WARN: ${e}`,...t)},be=(e,t)=>{ve[`${e}/${t}`]||(console.log(`Deprecated as of ${e}. ${t}`),ve[`${e}/${t}`]=!0)},xe=Error();function Se(e,t,{key:n}){let r=0,i=e[n],a={},o={};for(let e=1;e<=t.length;e++)o[e+r]=i[e],a[e+r]=!0,r+=y(t[e-1]);e[n]=o,e[n]._emit=a,e[n]._multi=!0}function Ce(e){e.scope&&typeof e.scope==`object`&&e.scope!==null&&(e.beginScope=e.scope,delete e.scope),typeof e.beginScope==`string`&&(e.beginScope={_wrap:e.beginScope}),typeof e.endScope==`string`&&(e.endScope={_wrap:e.endScope}),function(e){if(Array.isArray(e.begin)){if(e.skip||e.excludeBegin||e.returnBegin)throw A(`skip, excludeBegin, returnBegin not compatible with beginScope: {}`),xe;if(typeof e.beginScope!=`object`||e.beginScope===null)throw A(`beginScope must be object`),xe;Se(e,e.begin,{key:`beginScope`}),e.begin=x(e.begin,{joinWith:``})}}(e),function(e){if(Array.isArray(e.end)){if(e.skip||e.excludeEnd||e.returnEnd)throw A(`skip, excludeEnd, returnEnd not compatible with endScope: {}`),xe;if(typeof e.endScope!=`object`||e.endScope===null)throw A(`endScope must be object`),xe;Se(e,e.end,{key:`endScope`}),e.end=x(e.end,{joinWith:``})}}(e)}function we(e){return e?e.endsWithParent||we(e.starts):!1}var Te=`11.13.0`,Ee=class extends Error{constructor(e,t){super(e),this.name=`HTMLInjectionError`,this.html=t}},et=r,tt=i,nt=Symbol(`nomatch`),rt=7,it=function(e){let t=Object.create(null),r=Object.create(null),o=[],s=!0,c=`Could not find the language '{}', did you forget to load/include a language module?`,l={disableAutodetect:!0,name:`Plain text`,contains:[]},u={ignoreUnescapedHTML:!1,throwUnescapedHTML:!1,noHighlightRe:/^(no-?highlight)$/i,languageDetectRe:/\blang(?:uage)?-([\w-]+)\b/i,classPrefix:`hljs-`,cssSelector:`pre code`,languages:null,__emitter:f};function d(e){return u.noHighlightRe.test(e)}function b(e,t,n){let r=``,i=``;typeof t==`object`?(r=e,n=t.ignoreIllegals,i=t.language):(be(`10.7.0`,`highlight(lang, code, ...args) has been deprecated.`),be(`10.7.0`,`Please use highlight(code, options) instead.
 https://github.com/highlightjs/highlight.js/issues/2277`),i=e,r=t),n===void 0&&(n=!0);let a={code:r,language:i};O(`before:highlight`,a);let o=a.result?a.result:S(a.language,a.code,n);return o.code=a.code,O(`after:highlight`,o),o}function S(e,r,a,o){let l=Object.create(null);function d(e,t){return e.keywords[t]}function f(){if(!O.keywords){ie.addText(ae);return}let e=0;O.keywordPatternRe.lastIndex=0;let t=O.keywordPatternRe.exec(ae),n=``;for(;t;){n+=ae.substring(e,t.index);let r=E.case_insensitive?t[0].toLowerCase():t[0],i=d(O,r);if(i){let[e,a]=i;if(ie.addText(n),n=``,l[r]=(l[r]||0)+1,l[r]<=rt&&(oe+=a),e.startsWith(`_`))n+=t[0];else{let n=E.classNameAliases[e]||e;h(t[0],n)}}else n+=t[0];e=O.keywordPatternRe.lastIndex,t=O.keywordPatternRe.exec(ae)}n+=ae.substring(e),ie.addText(n)}function m(){O.subLanguage==null?f():function(){if(ae===``)return;let e=null;if(typeof O.subLanguage==`string`){if(!t[O.subLanguage]){ie.addText(ae);return}e=S(O.subLanguage,ae,!0,re[O.subLanguage]),re[O.subLanguage]=e._top}else e=C(ae,O.subLanguage.length?O.subLanguage:null);O.relevance>0&&(oe+=e.relevance),ie.__addSublanguage(e._emitter,e.language)}(),ae=``}function h(e,t){e!==``&&(ie.startScope(t),ie.addText(e),ie.endScope())}function g(e,t){let n=1,r=t.length-1;for(;n<=r;){if(!e._emit[n]){n++;continue}let r=E.classNameAliases[e[n]]||e[n],i=t[n];r?h(i,r):(ae=i,f(),ae=``),n++}}function _(e,t){return e.scope&&typeof e.scope==`string`&&ie.openNode(E.classNameAliases[e.scope]||e.scope),e.beginScope&&(e.beginScope._wrap?(h(ae,E.classNameAliases[e.beginScope._wrap]||e.beginScope._wrap),ae=``):e.beginScope._multi&&(g(e.beginScope,t),ae=``)),ne.push(e),O=e}function v(e,t,r){let i=ne[e],a=function(e,t){let n=e&&e.exec(t);return n&&n.index===0}(i.endRe,r);if(a){if(i[`on:end`]){let e=new n(i);i[`on:end`](t,e),e.isMatchIgnored&&(a=!1)}if(a){for(;ne[e].endsParent&&e>0;)e--;return e}}return i.endsWithParent&&e>0?v(e-1,t,r):null}function b(e){return O.matcher.regexIndex===0?(ae+=e[0],1):(le=!0,0)}let w={};function T(t,i){let o=i&&i[0];if(ae+=t,o==null)return m(),0;if(w.type===`begin`&&i.type===`end`&&w.index===i.index&&o===``){if(ae+=r.slice(i.index,i.index+1),!s){let t=Error(`0 width match regex (${e})`);throw t.languageName=e,t.badRule=w.rule,t}return 1}if(w=i,i.type===`begin`)return function(e){let t=e[0],r=e.rule,i=new n(r),a=[r.__beforeBegin,r[`on:begin`]];for(let n of a)if(n&&(n(e,i),i.isMatchIgnored))return b(t);return r.skip?ae+=t:(r.excludeBegin&&(ae+=t),m(),!r.returnBegin&&!r.excludeBegin&&(ae=t)),_(r,e),r.returnBegin?0:t.length}(i);if(i.type===`illegal`&&!a){let e=Error(`Illegal lexeme "`+o+`" for mode "`+(O.scope||`<unnamed>`)+`"`);throw e.mode=O,e}if(i.type===`end`){let e=function(e){let t=e[0],n=r.substring(e.index),i=v(ne.length-1,e,n);if(i===null)return nt;let a=ne[i],o=O;for(O.endScope&&O.endScope._wrap?(m(),h(t,O.endScope._wrap)):O.endScope&&O.endScope._multi?(m(),g(O.endScope,e)):o.skip?ae+=t:(o.returnEnd||o.excludeEnd||(ae+=t),m(),o.excludeEnd&&(ae=t));ne.length>i;)O.scope&&ie.closeNode(),!O.skip&&!O.subLanguage&&(oe+=O.relevance),ne.pop(),O=ne[ne.length-1];return a.starts&&_(a.starts,e),o.returnEnd?0:t.length}(i);if(e!==nt)return e}if(i.type===`illegal`&&o===``)return i.index===r.length||(ae+=`
 `),1;if(ce>1e5&&ce>i.index*3)throw Error(`potential infinite loop, way more iterations than matches`);return ae+=o,o.length}let E=D(e);if(!E)throw A(c.replace(`{}`,e)),Error(`Unknown language: "`+e+`"`);let ee=function(e){function t(t,n){return new RegExp(p(t),`m`+(e.case_insensitive?`i`:``)+(e.unicodeRegex?`u`:``)+(n?`g`:``))}class n{constructor(){this.matchIndexes={},this.regexes=[],this.matchAt=1,this.position=0}addRule(e,t){t.position=this.position++,this.matchIndexes[this.matchAt]=t,this.regexes.push([t,e]),this.matchAt+=y(e)+1}compile(){this.regexes.length===0&&(this.exec=()=>null);let e=this.regexes.map(e=>e[1]);this.matcherRe=t(x(e,{joinWith:`|`}),!0),this.lastIndex=0}exec(e){this.matcherRe.lastIndex=this.lastIndex;let t=this.matcherRe.exec(e);if(!t)return null;let n=t.findIndex((e,t)=>t>0&&e!==void 0),r=this.matchIndexes[n];return t.splice(0,n),Object.assign(t,r)}}class r{constructor(){this.rules=[],this.multiRegexes=[],this.count=0,this.lastIndex=0,this.regexIndex=0}getMatcher(e){if(this.multiRegexes[e])return this.multiRegexes[e];let t=new n;return this.rules.slice(e).forEach(([e,n])=>t.addRule(e,n)),t.compile(),this.multiRegexes[e]=t,t}resumingScanAtSamePosition(){return this.regexIndex!==0}considerAll(){this.regexIndex=0}addRule(e,t){this.rules.push([e,t]),t.type===`begin`&&this.count++}exec(e){let t=this.getMatcher(this.regexIndex);t.lastIndex=this.lastIndex;let n=t.exec(e);if(this.resumingScanAtSamePosition()&&!(n&&n.index===this.lastIndex)){let t=this.getMatcher(0);t.lastIndex=this.lastIndex+1,n=t.exec(e)}return n&&(this.regexIndex+=n.position+1,this.regexIndex===this.count&&this.considerAll()),n}}function a(n,o){let s=n;if(n.isCompiled)return s;[ue,fe,Ce,me].forEach(e=>e(n,o)),e.compilerExtensions.forEach(e=>e(n,o)),n.__beforeBegin=null,[de,k,pe].forEach(e=>e(n,o)),n.isCompiled=!0;let c=null;return typeof n.keywords==`object`&&n.keywords.$pattern&&(n.keywords=Object.assign({},n.keywords),c=n.keywords.$pattern,delete n.keywords.$pattern),c||=/\w+/,n.keywords&&=_e(n.keywords,e.case_insensitive),s.keywordPatternRe=t(c,!0),o&&(n.begin||=/\B|\b/,s.beginRe=t(s.begin),!n.end&&!n.endsWithParent&&(n.end=/\B|\b/),n.end&&(s.endRe=t(s.end)),s.terminatorEnd=p(s.end)||``,n.endsWithParent&&o.terminatorEnd&&(s.terminatorEnd+=(n.end?`|`:``)+o.terminatorEnd)),n.illegal&&(s.illegalRe=t(n.illegal)),n.contains||=[],n.contains=[].concat(...n.contains.map(function(e){return function(e){return e.variants&&!e.cachedVariants&&(e.cachedVariants=e.variants.map(function(t){return i(e,{variants:null},t)})),e.cachedVariants?e.cachedVariants:we(e)?i(e,{starts:e.starts?i(e.starts):null}):Object.isFrozen(e)?i(e):e}(e===`self`?n:e)})),n.contains.forEach(function(e){a(e,s)}),n.starts&&a(n.starts,o),s.matcher=function(e){let t=new r;return e.contains.forEach(e=>t.addRule(e.begin,{rule:e,type:`begin`})),e.terminatorEnd&&t.addRule(e.terminatorEnd,{type:`end`}),e.illegal&&t.addRule(e.illegal,{type:`illegal`}),t}(s),s}if(e.compilerExtensions||=[],e.contains&&e.contains.includes(`self`))throw Error("ERR: contains `self` is not supported at the top-level of a language.  See documentation.");return e.classNameAliases=i(e.classNameAliases||{}),a(e)}(E),te=``,ne=o?o.slice():[ee],O=ne[ne.length-1],re={},ie=new u.__emitter(u);for(let e=1;e<ne.length;e++){let t=ne[e].scope;t&&ie.openNode(t)}let ae=``,oe=0,se=0,ce=0,le=!1;try{if(E.__emitTokens)E.__emitTokens(r,ie);else{for(O.matcher.considerAll();;){ce++,le?le=!1:O.matcher.considerAll(),O.matcher.lastIndex=se;let e=O.matcher.exec(r);if(!e)break;let t=T(r.substring(se,e.index),e);se=e.index+t}T(r.substring(se))}return ie.finalize(),te=ie.toHTML(),{language:e,value:te,relevance:oe,illegal:!1,_emitter:ie,_top:ne}}catch(t){if(t.message&&t.message.includes(`Illegal`))return{language:e,value:et(r),illegal:!0,relevance:0,_illegalBy:{message:t.message,index:se,context:r.slice(se-100,se+100),mode:t.mode,resultSoFar:te},_emitter:ie};if(s)return{language:e,value:et(r),illegal:!1,relevance:0,errorRaised:t,_emitter:ie,_top:ne};throw t}}function C(e,n){var r;n=n||u.languages||Object.keys(t);let i=((r={value:et(e),illegal:!1,relevance:0,_top:[l],_emitter:new u.__emitter(u)})._emitter.addText(e),r),a=n.filter(D).filter(ne).map(t=>S(t,e,!1));a.unshift(i);let[o,s]=a.sort((e,t)=>{if(e.relevance!==t.relevance)return t.relevance-e.relevance;if(e.language&&t.language){if(D(e.language).supersetOf===t.language)return 1;if(D(t.language).supersetOf===e.language)return-1}return 0}),c=o;return c.secondBest=s,c}function w(e){let t=null,n=function(e){let t=e.className+` `;t+=e.parentNode?e.parentNode.className:``;let n=u.languageDetectRe.exec(t);if(n){let t=D(n[1]);return t||(ye(c.replace(`{}`,n[1])),ye(`Falling back to no-highlight mode for this block.`,e)),t?n[1]:`no-highlight`}return t.split(/\s+/).find(e=>d(e)||D(e))}(e);if(d(n))return;if(O(`before:highlightElement`,{el:e,language:n}),e.dataset.highlighted){console.log("Element previously highlighted. To highlight again, first unset `dataset.highlighted`.",e);return}if(e.children.length>0&&(u.ignoreUnescapedHTML||(console.warn(`One of your code blocks includes unescaped HTML. This is a potentially serious security risk.`),console.warn(`https://github.com/highlightjs/highlight.js/wiki/security`),console.warn(`The element with unescaped HTML:`),console.warn(e)),u.throwUnescapedHTML))throw new Ee(`One of your code blocks includes unescaped HTML.`,e.innerHTML);t=e;let i=t.textContent,a=n?b(i,{language:n,ignoreIllegals:!0}):C(i);e.innerHTML=a.value,e.dataset.highlighted=`yes`,function(e,t,n){let i=t&&r[t]||n;e.classList.add(`hljs`),e.classList.add(`language-${i}`)}(e,n,a.language),e.result={language:a.language,re:a.relevance,relevance:a.relevance},a.secondBest&&(e.secondBest={language:a.secondBest.language,relevance:a.secondBest.relevance}),O(`after:highlightElement`,{el:e,result:a,text:i})}let T=()=>{ee(),be(`10.6.0`,`initHighlighting() deprecated.  Use highlightAll() now.`)},E=!1;function ee(e){let t=e&&e.root||document;t===document&&document.readyState===`loading`?(E||window.addEventListener(`DOMContentLoaded`,function(){ee(e)},!1),E=!0):t.querySelectorAll(u.cssSelector).forEach(w)}function D(e){return e=(e||``).toLowerCase(),t[e]||t[r[e]]}function te(e,{languageName:t}){typeof e==`string`&&(e=[e]),e.forEach(e=>{r[e.toLowerCase()]=t})}function ne(e){let t=D(e);return t&&!t.disableAutodetect}function O(e,t){let n=e;o.forEach(function(e){e[n]&&e[n](t)})}Object.assign(e,{highlight:b,highlightAuto:C,highlightAll:ee,highlightElement:w,highlightBlock:function(e){return be(`10.7.0`,`highlightBlock will be removed entirely in v12.0`),be(`10.7.0`,`Please use highlightElement now.`),w(e)},configure:function(e){u=tt(u,e)},initHighlighting:T,initHighlightingOnLoad:function(){ee(),be(`10.6.0`,`initHighlightingOnLoad() deprecated.  Use highlightAll() now.`)},registerLanguage:function(n,r){let i=null;try{i=r(e)}catch(e){if(A(`Language definition for '{}' could not be registered.`.replace(`{}`,n)),s)A(e);else throw e;i=l}i.name||(i.name=n),t[n]=i,i.rawDefinition=r.bind(null,e),i.aliases&&te(i.aliases,{languageName:n})},unregisterLanguage:function(e){delete t[e];for(let t of Object.keys(r))r[t]===e&&delete r[t]},listLanguages:function(){return Object.keys(t)},getLanguage:D,registerAliases:te,autoDetection:ne,inherit:tt,addPlugin:function(e){(function(e){e[`before:highlightBlock`]&&!e[`before:highlightElement`]&&(e[`before:highlightElement`]=t=>{e[`before:highlightBlock`](Object.assign({block:t.el},t))}),e[`after:highlightBlock`]&&!e[`after:highlightElement`]&&(e[`after:highlightElement`]=t=>{e[`after:highlightBlock`](Object.assign({block:t.el},t))})})(e),o.push(e)},removePlugin:function(e){let t=o.indexOf(e);t!==-1&&o.splice(t,1)}}),e.debugMode=function(){s=!1},e.safeMode=function(){s=!0},e.versionString=Te,e.regex={concat:_,lookahead:m,either:v,optional:g,anyNumberOfTimes:h};for(let e in ce)typeof ce[e]==`object`&&a(ce[e]);return Object.assign(e,ce),e},at=it({});at.newInstance=()=>it({}),t.exports=at,at.HighlightJS=at,at.default=at}))()).default,N=class e extends Error{constructor(t,n){var r=`KaTeX parse error: `+t,i,a,o=n&&n.loc;if(o&&o.start<=o.end){var s=o.lexer.input;i=o.start,a=o.end,i===s.length?r+=` at end of input: `:r+=` at position `+(i+1)+`: `;var c=s.slice(i,a).replace(/[^]/g,`$&̲`),l=i>15?`…`+s.slice(i-15,i):s.slice(0,i),u=a+15<s.length?s.slice(a,a+15)+`…`:s.slice(a);r+=l+c+u}super(r),this.name=`ParseError`,this.position=void 0,this.length=void 0,this.rawMessage=void 0,Object.setPrototypeOf(this,e.prototype),this.position=i,i!=null&&a!=null&&(this.length=a-i),this.rawMessage=t}},ci=/([A-Z])/g,li=e=>e.replace(ci,`-$1`).toLowerCase(),ui={"&":`&amp;`,">":`&gt;`,"<":`&lt;`,'"':`&quot;`,"'":`&#x27;`},di=/[&><"']/g,fi=e=>String(e).replace(di,e=>ui[e]),pi=e=>e.type===`ordgroup`||e.type===`color`?e.body.length===1?pi(e.body[0]):e:e.type===`font`?pi(e.body):e,mi=new Set([`mathord`,`textord`,`atom`]),hi=e=>mi.has(pi(e).type),gi=e=>{var t=/^[\x00-\x20]*([^\\/#?]*?)(:|&#0*58|&#x0*3a|&colon)/i.exec(e);return t?t[2]!==`:`||!/^[a-zA-Z][a-zA-Z0-9+\-.]*$/.test(t[1])?null:t[1].toLowerCase():`_relative`},_i={displayMode:{type:`boolean`,description:`Render math in display mode, which puts the math in display style (so \\int and \\sum are large, for example), and centers the math on the page on its own line.`,cli:`-d, --display-mode`},output:{type:{enum:[`htmlAndMathml`,`html`,`mathml`]},description:`Determines the markup language of the output.`,cli:`-F, --format <type>`},leqno:{type:`boolean`,description:`Render display math in leqno style (left-justified tags).`},fleqn:{type:`boolean`,description:`Render display math flush left.`},throwOnError:{type:`boolean`,default:!0,cli:`-t, --no-throw-on-error`,cliDescription:`Render errors (in the color given by --error-color) instead of throwing a ParseError exception when encountering an error.`},errorColor:{type:`string`,default:`#cc0000`,cli:`-c, --error-color <color>`,cliDescription:`A color string given in the format 'rgb' or 'rrggbb' (no #). This option determines the color of errors rendered by the -t option.`,cliProcessor:e=>`#`+e},macros:{type:`object`,cli:`-m, --macro <def>`,cliDescription:`Define custom macro of the form '\\foo:expansion' (use multiple -m arguments for multiple macros).`,cliDefault:[],cliProcessor:(e,t)=>(t.push(e),t)},minRuleThickness:{type:`number`,description:"Specifies a minimum thickness, in ems, for fraction lines, `\\sqrt` top lines, `{array}` vertical lines, `\\hline`, `\\hdashline`, `\\underline`, `\\overline`, and the borders of `\\fbox`, `\\boxed`, and `\\fcolorbox`.",processor:e=>Math.max(0,e),cli:`--min-rule-thickness <size>`,cliProcessor:parseFloat},colorIsTextColor:{type:`boolean`,description:`Makes \\color behave like LaTeX's 2-argument \\textcolor, instead of LaTeX's one-argument \\color mode change.`,cli:`-b, --color-is-text-color`},strict:{type:[{enum:[`warn`,`ignore`,`error`]},`boolean`,`function`],description:`Turn on strict / LaTeX faithfulness mode, which throws an error if the input uses features that are not supported by LaTeX.`,cli:`-S, --strict`,cliDefault:!1},trust:{type:[`boolean`,`function`],description:`Trust the input, enabling all HTML features such as \\url.`,cli:`-T, --trust`},maxSize:{type:`number`,default:1/0,description:`If non-zero, all user-specified sizes, e.g. in \\rule{500em}{500em}, will be capped to maxSize ems. Otherwise, elements and spaces can be arbitrarily large`,processor:e=>Math.max(0,e),cli:`-s, --max-size <n>`,cliProcessor:parseInt},maxExpand:{type:`number`,default:1e3,description:`Limit the number of macro expansions to the specified number, to prevent e.g. infinite macro loops. If set to Infinity, the macro expander will try to fully expand as in LaTeX.`,processor:e=>Math.max(0,e),cli:`-e, --max-expand <n>`,cliProcessor:e=>e===`Infinity`?1/0:parseInt(e)},globalGroup:{type:`boolean`,cli:!1}};function vi(e,t,n,r){var i=Object.prototype.hasOwnProperty.call(n,t)?n[t]:void 0,a=Object.prototype.hasOwnProperty.call(r,`processor`)?r.processor:void 0;e[t]=i===void 0?Object.prototype.hasOwnProperty.call(r,`default`)&&r.default!==void 0?r.default:function(e){if(typeof e!=`string`)return e.enum[0];switch(e){case`boolean`:return!1;case`string`:return``;case`number`:return 0;case`object`:return{};default:throw Error(`Unexpected schema type; settings must declare an explicit default.`)}}(Array.isArray(r.type)?r.type[0]:r.type):a?a(i):i}var yi=class{constructor(e){e===void 0&&(e={}),this.displayMode=void 0,this.output=void 0,this.leqno=void 0,this.fleqn=void 0,this.throwOnError=void 0,this.errorColor=void 0,this.macros=void 0,this.minRuleThickness=void 0,this.colorIsTextColor=void 0,this.strict=void 0,this.trust=void 0,this.maxSize=void 0,this.maxExpand=void 0,this.globalGroup=void 0,e||={};for(var t of Object.keys(_i)){var n=_i[t];n&&vi(this,t,e,n)}}isTrusted(e){if(`url`in e&&e.url&&!e.protocol){var t=gi(e.url);if(t==null)return!1;e.protocol=t}return!!(typeof this.trust==`function`?this.trust(e):this.trust)}},bi=class{constructor(e,t,n){this.id=void 0,this.size=void 0,this.cramped=void 0,this.id=e,this.size=t,this.cramped=n}sup(){return xi[Si[this.id]]}sub(){return xi[Ci[this.id]]}fracNum(){return xi[wi[this.id]]}fracDen(){return xi[Ti[this.id]]}cramp(){return xi[Ei[this.id]]}text(){return xi[ea[this.id]]}isTight(){return this.size>=2}},xi=[new bi(0,0,!1),new bi(1,0,!0),new bi(2,1,!1),new bi(3,1,!0),new bi(4,2,!1),new bi(5,2,!0),new bi(6,3,!1),new bi(7,3,!0)],Si=[4,5,4,5,6,7,6,7],Ci=[5,5,5,5,7,7,7,7],wi=[2,3,4,5,6,7,6,7],Ti=[3,3,5,5,7,7,7,7],Ei=[1,1,3,3,5,5,7,7],ea=[0,1,2,3,2,3,2,3],P={DISPLAY:xi[0],TEXT:xi[2],SCRIPT:xi[4],SCRIPTSCRIPT:xi[6]},ta=[{name:`latin`,blocks:[[256,591],[768,879]]},{name:`cyrillic`,blocks:[[1024,1279]]},{name:`armenian`,blocks:[[1328,1423]]},{name:`brahmic`,blocks:[[2304,4255]]},{name:`georgian`,blocks:[[4256,4351]]},{name:`cjk`,blocks:[[12288,12543],[19968,40879],[65280,65376]]},{name:`hangul`,blocks:[[44032,55215]]}],na=[];ta.forEach(e=>e.blocks.forEach(e=>na.push(...e)));function ra(e){for(var t=0;t<na.length;t+=2)if(e>=na[t]&&e<=na[t+1])return!0;return!1}var ia=e=>e+` `+e,aa=80,oa=function(e,t){return`M95,`+(622+e+t)+`
@@ -6260,7 +6608,7 @@ ${e}</tr>
 `}tablecell(e){let t=this.parser.parseInline(e.tokens),n=e.header?`th`:`td`;return(e.align?`<${n} align="${e.align}">`:`<${n}>`)+t+`</${n}>
 `}strong({tokens:e}){return`<strong>${this.parser.parseInline(e)}</strong>`}em({tokens:e}){return`<em>${this.parser.parseInline(e)}</em>`}codespan({text:e}){return`<code>${m0(e,!0)}</code>`}br(e){return`<br>`}del({tokens:e}){return`<del>${this.parser.parseInline(e)}</del>`}link({href:e,title:t,text:n,tokens:r,autolink:i}){let a=i?m0(n,!0):this.parser.parseInline(r),o=h0(e);if(o===null)return a;e=m0(o,i);let s=`<a href="`+e+`"`;return t&&(s+=` title="`+m0(t)+`"`),s+=`>`+a+`</a>`}image({href:e,title:t,text:n,tokens:r}){r&&(n=this.parser.parseInline(ey(r),this.parser.textRenderer));let i=h0(e);if(i===null)return m0(n);e=i;let a=`<img src="${m0(e)}" alt="${m0(n)}"`;return t&&(a+=` title="${m0(t)}"`),a+=`>`}text(e){return`tokens`in e&&e.tokens?this.parser.parseInline(e.tokens):`escaped`in e&&e.escaped?e.text:m0(e.text)}},ny=class{parser;strong({text:e,tokens:t}){return t?this.parser.parseInline(t,this):e}em({text:e,tokens:t}){return t?this.parser.parseInline(t,this):e}codespan({text:e}){return e}del({text:e,tokens:t}){return t?this.parser.parseInline(t,this):e}html({text:e}){return e}text({text:e}){return e}link({text:e,tokens:t}){return t?this.parser.parseInline(t,this):e}image({text:e,tokens:t}){return t?this.parser.parseInline(t,this):e}br(){return`
 `}checkbox({raw:e}){return e}},ry=class e{options;renderer;textRenderer;constructor(e){this.options=e||vh,this.options.renderer=this.options.renderer||new ty,this.renderer=this.options.renderer,this.renderer.options=this.options,this.renderer.parser=this,this.textRenderer=new ny,this.textRenderer.parser=this}static parse(t,n){return new e(n).parse(t)}static parseInline(t,n){return new e(n).parseInline(t)}parse(e){this.renderer.parser=this;let t=``;for(let n=0;n<e.length;n++){let r=e[n],i=this.options.extensions?.renderers;if(i&&Object.hasOwn(i,r.type)&&i[r.type]){let e=i[r.type].call({parser:this},r);if(e!==!1||![`space`,`hr`,`heading`,`code`,`table`,`blockquote`,`list`,`checkbox`,`html`,`def`,`paragraph`,`text`].includes(r.type)){t+=e===!1?``:e??``;continue}}switch(r.type){case`space`:t+=this.renderer.space(r);break;case`hr`:t+=this.renderer.hr(r);break;case`heading`:t+=this.renderer.heading(r);break;case`code`:t+=this.renderer.code(r);break;case`table`:t+=this.renderer.table(r);break;case`blockquote`:t+=this.renderer.blockquote(r);break;case`list`:t+=this.renderer.list(r);break;case`checkbox`:t+=this.renderer.checkbox(r);break;case`html`:t+=this.renderer.html(r);break;case`def`:t+=this.renderer.def(r);break;case`paragraph`:t+=this.renderer.paragraph(r);break;case`text`:t+=this.renderer.text(r);break;default:{let e=`Token with "`+r.type+`" type was not found.`;if(this.options.silent)return console.error(e),``;throw Error(e)}}}return t}parseInline(e,t=this.renderer){t.parser=this;let n=``;for(let r=0;r<e.length;r++){let i=e[r],a=this.options.extensions?.renderers;if(a&&Object.hasOwn(a,i.type)&&a[i.type]){let e=a[i.type].call({parser:this},i);if(e!==!1||![`escape`,`html`,`link`,`image`,`checkbox`,`strong`,`em`,`codespan`,`br`,`del`,`text`].includes(i.type)){n+=e===!1?``:e??``;continue}}switch(i.type){case`escape`:n+=t.text(i);break;case`html`:n+=t.html(i);break;case`link`:n+=t.link(i);break;case`image`:n+=t.image(i);break;case`checkbox`:n+=t.checkbox(i);break;case`strong`:n+=t.strong(i);break;case`em`:n+=t.em(i);break;case`codespan`:n+=t.codespan(i);break;case`br`:n+=t.br(i);break;case`del`:n+=t.del(i);break;case`text`:n+=t.text(i);break;default:{let e=`Token with "`+i.type+`" type was not found.`;if(this.options.silent)return console.error(e),``;throw Error(e)}}}return n}},iy=class{options;block;constructor(e){this.options=e||vh}static passThroughHooks=new Set([`preprocess`,`postprocess`,`processAllTokens`,`emStrongMask`]);static passThroughHooksRespectAsync=new Set([`preprocess`,`postprocess`,`processAllTokens`]);preprocess(e){return e}postprocess(e){return e}processAllTokens(e){return e}emStrongMask(e){return e}provideLexer(e=this.block){return e?Ev.lex:Ev.lexInline}provideParser(e=this.block){return e?ry.parse:ry.parseInline}},ay=new Set([`options`,`parser`]),oy=new Set([`options`,`rules`,`lexer`]),sy=new Set([`options`,`block`]);function cy(e,t){if(Array.isArray(t))for(let n=0;n<t.length;n++)e.push(t[n]);else e.push(t)}var ly=class{#e=0;defaults=_h();options=this.setOptions;parse=this.#t(!0);parseInline=this.#t(!1);Parser=ry;Renderer=ty;TextRenderer=ny;Lexer=Ev;Tokenizer=wv;Hooks=iy;constructor(...e){this.use(...e)}walkTokens(e,t){return this.walkTokensWithExtensions(e,t,this.defaults.extensions)}walkTokensWithExtensions(e,t,n){let r=[];for(let i of e)switch(cy(r,t.call(this,i)),i.type){case`table`:{let e=i;for(let i of e.header)cy(r,this.walkTokensWithExtensions(i.tokens,t,n));for(let i of e.rows)for(let e of i)cy(r,this.walkTokensWithExtensions(e.tokens,t,n));break}case`list`:{let e=i;cy(r,this.walkTokensWithExtensions(e.items,t,n));break}default:{let e=i,a=n?.childTokens&&Object.hasOwn(n.childTokens,e.type)?n.childTokens[e.type]:void 0;a?a.forEach(i=>{if(e[i]){let a=e[i].flat(1/0);cy(r,this.walkTokensWithExtensions(a,t,n))}}):e.tokens&&cy(r,this.walkTokensWithExtensions(e.tokens,t,n))}}return r}use(...e){let t=this.defaults.extensions||{renderers:Object.create(null),childTokens:Object.create(null)};return e.forEach(e=>{let n={...e};if(n.async=this.defaults.async||n.async||!1,e.extensions&&(e.extensions.forEach(e=>{if(!e.name)throw Error(`extension name required`);if(`renderer`in e&&e.renderer){let n=e.renderer,r=t.renderers[e.name];r?t.renderers[e.name]=function(...e){let t=n.apply(this,e);return t===!1&&(t=r.apply(this,e)),t}:t.renderers[e.name]=n}if(`tokenizer`in e&&e.tokenizer){if(!e.level||e.level!==`block`&&e.level!==`inline`)throw Error(`extension level must be 'block' or 'inline'`);let n=t[e.level];n?n.unshift(e.tokenizer):t[e.level]=[e.tokenizer],e.start&&(e.level===`block`?t.startBlock?t.startBlock.push(e.start):t.startBlock=[e.start]:e.level===`inline`&&(t.startInline?t.startInline.push(e.start):t.startInline=[e.start]))}`childTokens`in e&&e.childTokens&&(t.childTokens[e.name]=e.childTokens)}),n.extensions=t),e.renderer){let t=this.defaults.renderer||new ty(this.defaults);for(let n in e.renderer){if(!(n in t)||n in Object.prototype)throw Error(`renderer '${n}' does not exist`);if(ay.has(n))continue;let r=n,i=e.renderer[r];if(i===void 0)continue;let a=t[r];t[r]=(...e)=>{let n=i.apply(t,e);return n===!1&&(n=a.apply(t,e)),n===!1?``:n??``}}n.renderer=t}if(e.tokenizer){let t=this.defaults.tokenizer||new wv(this.defaults);for(let n in e.tokenizer){if(!(n in t)||n in Object.prototype)throw Error(`tokenizer '${n}' does not exist`);if(oy.has(n))continue;let r=n,i=e.tokenizer[r];if(i===void 0)continue;let a=t[r];t[r]=(...e)=>{let n=i.apply(t,e);return n===!1&&(n=a.apply(t,e)),n}}n.tokenizer=t}if(e.hooks){let t=this.defaults.hooks||new iy;for(let n in e.hooks){if(!(n in t)||n in Object.prototype)throw Error(`hook '${n}' does not exist`);if(sy.has(n))continue;let r=n,i=e.hooks[r];if(i===void 0)continue;let a=t[r];if(iy.passThroughHooks.has(n)){let e=iy.passThroughHooksRespectAsync.has(n);t[r]=function(n){let r=(this&&typeof this==`object`?`options`in this&&this.options?this:`lexer`in this?this.lexer?.options?.hooks:void 0:void 0)??t;if(e&&r.options.async)return(async()=>{let e=await i.call(r,n);return a.call(r,e)})();let o=i.call(r,n);return a.call(r,o)}}else t[r]=function(...e){let n=this&&typeof this==`object`&&this.options?this:t;if(n.options.async)return(async()=>{let t=await i.apply(n,e);return t===!1&&(t=await a.apply(n,e)),t})();let r=i.apply(n,e);return r===!1&&(r=a.apply(n,e)),r}}n.hooks=t}if(e.walkTokens){let t=this.defaults.walkTokens,r=e.walkTokens;n.walkTokens=function(e){let n=[];return cy(n,r.call(this,e)),t&&cy(n,t.call(this,e)),n}}this.defaults={...this.defaults,...n}}),this}setOptions(e){return this.defaults={...this.defaults,...e},this}lexer(e,t){return Ev.lex(e,t??this.defaults)}parser(e,t){return ry.parse(e,t??this.defaults)}#t(e){return(t,n)=>{let r={...n},i={...this.defaults,...r},a=this.#n(!!i.silent,!!i.async);if(this.defaults.async===!0&&r.async===!1)return a(Error(`marked(): The async option was set to true by an extension. Remove async: false from the parse options object to return a Promise.`));if(typeof t>`u`||t===null)return a(Error(`marked(): input parameter is undefined or null`));if(typeof t!=`string`)return a(Error(`marked(): input parameter is of type `+Object.prototype.toString.call(t)+`, string expected`));if(i.hooks&&((i.async||this.#e||i.hooks!==this.defaults.hooks)&&Object.getPrototypeOf(i.hooks)===iy.prototype&&(i.hooks=Object.assign(Object.create(iy.prototype),i.hooks)),i.hooks.options=i,i.hooks.block=e),i.async)return(async()=>{let n=i.hooks?await i.hooks.preprocess(t):t,r=await(i.hooks?await i.hooks.provideLexer(e):e?Ev.lex:Ev.lexInline)(n,i),a=i.hooks?await i.hooks.processAllTokens(r):r;i.walkTokens&&await Promise.all(this.walkTokensWithExtensions(a,i.walkTokens,i.extensions));let o=await(i.hooks?await i.hooks.provideParser(e):e?ry.parse:ry.parseInline)(a,i);return i.hooks?await i.hooks.postprocess(o):o})().catch(a);let o=i.hooks;try{o&&(this.#e++,t=o.preprocess(t));let n=(i.hooks?i.hooks.provideLexer(e):e?Ev.lex:Ev.lexInline)(t,i);i.hooks&&(n=i.hooks.processAllTokens(n)),i.walkTokens&&this.walkTokensWithExtensions(n,i.walkTokens,i.extensions);let r=(i.hooks?i.hooks.provideParser(e):e?ry.parse:ry.parseInline)(n,i);return i.hooks&&(r=i.hooks.postprocess(r)),r}catch(e){return a(e)}finally{o&&this.#e--}}}#n(e,t){return n=>{let r=n instanceof Error?n:Error(String(n)),i=r.message+`
-Please report this to https://github.com/markedjs/marked.`;if(e){let e=`<p>An error occurred:</p><pre>`+m0(i,!0)+`</pre>`;return t?Promise.resolve(e):e}try{r.message=i}catch{}if(t)return Promise.reject(r);throw r}}},Z=new ly;function Q(e,t){return Z.parse(e,t)}Q.options=Q.setOptions=function(e){return Z.setOptions(e),Q.defaults=Z.defaults,yh(Q.defaults),Q},Q.getDefaults=_h,Q.defaults=vh,Q.use=function(...e){return Z.use(...e),Q.defaults=Z.defaults,yh(Q.defaults),Q},Q.walkTokens=function(e,t){return Z.walkTokens(e,t)},Q.parseInline=function(e,t){return Z.parseInline(e,t)},Q.Parser=ry,Q.parser=ry.parse,Q.Renderer=ty,Q.TextRenderer=ny,Q.Lexer=Ev,Q.lexer=Ev.lex,Q.Tokenizer=wv,Q.Hooks=iy,Q.parse=Q,Q.options,Q.setOptions,Q.walkTokens,Q.parseInline,ry.parse,Ev.lex,si.registerLanguage(`python`,function(e){let t=e.regex,n=/[\p{XID_Start}_]\p{XID_Continue}*/u,r=t.concat(n,`(?:`,/[ \t]*\.[ \t]*/,n,`)*`),i=t.concat(/[ \t]*/,t.either(t.concat(/(?:\.[ \t]*)*/,r,/[ \t]+/),/(?:\.[ \t]*)+/),/import\b/),a=`and.as.assert.async.await.break.case.class.continue.def.del.elif.else.except.finally.for.from.global.if.import.in.is.lambda.lazy.match.nonlocal|10.not.or.pass.raise.return.try.while.with.yield`.split(`.`),o={$pattern:/[A-Za-z]\w+|__\w+__/,keyword:a,built_in:`__import__.abs.aiter.all.anext.any.ascii.bin.bool.breakpoint.bytearray.bytes.callable.chr.classmethod.compile.complex.delattr.dict.dir.divmod.enumerate.eval.exec.filter.float.format.frozendict.frozenset.getattr.globals.hasattr.hash.help.hex.id.input.int.isinstance.issubclass.iter.len.list.locals.map.max.memoryview.min.next.object.oct.open.ord.pow.print.property.range.repr.reversed.round.sentinel.set.setattr.slice.sorted.staticmethod.str.sum.super.tuple.type.vars.zip`.split(`.`),literal:[`__debug__`,`Ellipsis`,`False`,`None`,`NotImplemented`,`True`],type:[`Any`,`Callable`,`Coroutine`,`Dict`,`List`,`Literal`,`Generic`,`Optional`,`Sequence`,`Set`,`Tuple`,`Type`,`Union`]},s={variants:[{match:[/^[ \t]{0,40}/,/>>> /],scope:{2:`meta`}},{match:/^\.\.\. /,scope:`meta`}]},c={className:`subst`,begin:/\{/,end:/\}/,keywords:o,illegal:/#/},l={begin:/:/,end:/(?=\})/,contains:[]},u={begin:/\{/,end:/\}/,keywords:o,contains:[]},d={begin:/\(/,end:/\)/,keywords:o,contains:[]},f={begin:/\[/,end:/\]/,keywords:o,contains:[]},p={begin:/\{\{/,relevance:0},m={begin:/\\[^{]/},h={begin:/\\N\{[^{}\n]*\}/},g={className:`string`,contains:[e.BACKSLASH_ESCAPE],variants:[{begin:/([uU]|[bB]|[rR]|[bB][rR]|[rR][bB])?'''/,end:/'''/,contains:[e.BACKSLASH_ESCAPE,s],relevance:10},{begin:/([uU]|[bB]|[rR]|[bB][rR]|[rR][bB])?"""/,end:/"""/,contains:[e.BACKSLASH_ESCAPE,s],relevance:10},{begin:/[fFtT]'''/,end:/'''/,contains:[h,m,s,p,c]},{begin:/[fFtT]"""/,end:/"""/,contains:[h,m,s,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])'''/,end:/'''/,contains:[m,s,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])"""/,end:/"""/,contains:[m,s,p,c]},{begin:/([uU]|[rR])'/,end:/'/,relevance:10},{begin:/([uU]|[rR])"/,end:/"/,relevance:10},{begin:/([bB]|[bB][rR]|[rR][bB])'/,end:/'/},{begin:/([bB]|[bB][rR]|[rR][bB])"/,end:/"/},{begin:/[fFtT]'/,end:/'/,contains:[h,m,p,c]},{begin:/[fFtT]"/,end:/"/,contains:[h,m,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])'/,end:/'/,contains:[m,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])"/,end:/"/,contains:[m,p,c]},e.APOS_STRING_MODE,e.QUOTE_STRING_MODE]},_=`[0-9](_?[0-9])*`,v=`(\\b(${_}))?\\.(${_})|\\b(${_})\\.`,y=`\\b|${a.join(`|`)}`,b={className:`number`,relevance:0,variants:[{begin:`(\\b(${_})|(${v}))[eE][+-]?(${_})[jJ]?(?=${y})`},{begin:`(${v})[jJ]?`},{begin:`\\b([1-9](_?[0-9])*|0+(_?0)*)[lLjJ]?(?=${y})`},{begin:`\\b0[bB](_?[01])+[lL]?(?=${y})`},{begin:`\\b0[oO](_?[0-7])+[lL]?(?=${y})`},{begin:`\\b0[xX](_?[0-9a-fA-F])+[lL]?(?=${y})`},{begin:`\\b(${_})[jJ](?=${y})`}]},x={className:`comment`,begin:t.lookahead(/# type:/),end:/$/,keywords:o,contains:[{begin:/# type:/},{begin:/#/,end:/\b\B/,endsWithParent:!0}]},S={className:`params`,variants:[{className:``,begin:/\(\s*\)/,skip:!0},{begin:/\(/,end:/\)/,excludeBegin:!0,excludeEnd:!0,keywords:o,contains:[`self`,s,b,g,e.HASH_COMMENT_MODE]}]};return l.contains=[c,b],d.contains=[`self`,f,u,g,b,s],f.contains=[`self`,d,u,g,b,s],u.contains=[`self`,d,f,g,b,s],c.contains=[l,d,f,u,g,b,s],{name:`Python`,aliases:[`py`,`gyp`,`ipython`],unicodeRegex:!0,keywords:o,illegal:/(<\/|\?)|=>/,contains:[s,b,{scope:`variable.language`,match:/\bself\b/},{beginKeywords:`if`,relevance:0},{match:/\bor\b/,scope:`keyword`},{begin:t.either(/\bimport\b/,t.concat(/\bfrom\b/,t.lookahead(i))),end:/$/,keywords:`from import as`,contains:[e.HASH_COMMENT_MODE]},{match:[/\./,n,/(?=\s*\()/],scope:{2:`title.function.invoke`}},{match:[/\./,n,/(?!\s*[\(\[])/],scope:{2:`property`}},g,x,e.HASH_COMMENT_MODE,{match:[/\bdef/,/\s+/,n],scope:{1:`keyword`,3:`title.function`},contains:[S]},{variants:[{match:[/\bclass/,/\s+/,n,/\s*/,/\(\s*/,n,/\s*\)/]},{match:[/\bclass/,/\s+/,n]}],scope:{1:`keyword`,3:`title.class`,6:`title.class.inherited`}},{className:`meta`,begin:/^[\t ]*@/,end:/(?=#)|$/,contains:[b,S,g]}]}});var uy=(e,t)=>gh.renderToString(e,{displayMode:t,throwOnError:!0,strict:!1}),dy=e=>si.highlight(e,{language:`python`}).value,fy=new ly({extensions:[{name:`shapes`,level:`block`,start:e=>e.indexOf(`@shapes `),tokenizer(e){let t=/^@shapes (.+)(?:\n|$)/.exec(e);return t?{type:`shapes`,raw:t[0],text:t[1]}:void 0},renderer:e=>(e=>`<div class="shapes" aria-hidden="true">${e.split(` ; `).map(e=>{let t=/^\$(.+)\$ (\d+)x(\d+) ([a-z])(?:@(\w+))?(?: \| (.+))?$/.exec(e.trim());return t?{tex:t[1],rows:+t[2],cols:+t[3],color:t[4],on:t[5]??``,size:t[6]??``}:{op:e.trim()}}).map(e=>`op`in e?`<span class="op">${e.op.replace(/^\$(.+)\$$/,(e,t)=>uy(t,!1))}</span>`:`<span class="shape"><b>${uy(e.tex,!1)}</b><span class="cells-${e.color}" style="grid-template-columns:repeat(${e.cols},1fr)">${Array.from({length:e.rows*e.cols},(t,n)=>`<i${((e,t,n,r)=>!e||(e===`diag`?t===n:e===`tril`?n<=t:e===`perm`?n===(t+1)%r:e===`pairs`?(n>>1)%2==0:e[0]===`r`?t===e.slice(1)-1:n===e.slice(1)-1))(e.on,Math.floor(n/e.cols),n%e.cols,e.rows)?``:` class="off"`}></i>`).join(``)}</span><small>${e.size?uy(e.size,!1):``}</small></span>`).join(``)}</div>`)(e.text)},{name:`mathBlock`,level:`block`,start:e=>e.indexOf(`$$`),tokenizer(e){let t=/^\$\$([\s\S]+?)\$\$(?:\n|$)/.exec(e);return t?{type:`mathBlock`,raw:t[0],text:t[1].trim()}:void 0},renderer:e=>`<div class="math">${uy(e.text,!0)}</div>`},{name:`mathInline`,level:`inline`,start:e=>e.indexOf(`$`),tokenizer(e){let t=/^\$(?!\s|\$)((?:\\.|[^$\\\n])+?)\$(?!\d)/.exec(e);return t?{type:`mathInline`,raw:t[0],text:t[1]}:void 0},renderer:e=>uy(e.text,!1)}],renderer:{code:({text:e,lang:t})=>t===`python`&&`<pre><code class="hljs">${dy(e)}</code></pre>`}}),py=g.memo(function({text:e,inline:t}){let n=g.useMemo(()=>t?(e=>fy.parseInline(e,{async:!1}))(e):(e=>fy.parse(e,{async:!1}))(e),[e,t]);return t?M.jsx(`span`,{dangerouslySetInnerHTML:{__html:n}}):M.jsx(`div`,{className:`prose`,dangerouslySetInnerHTML:{__html:n}})}),my=e=>e.ids.map(t=>S(ln(t),e.seed)),hy=e=>`${Math.floor(100*e+1e-9)}%`;function gy({q:e,n:t,res:n,onChange:r,reveal:i,go:a}){let o=g.useRef(null),s=i&&w(e,n),c=(e.correct?.length??0)>1,l=Array.isArray(n)?n:[];return M.jsxs(`fieldset`,{ref:o,className:`question ${i?s?`right`:`wrong`:``}`,disabled:!r,children:[M.jsxs(`legend`,{children:[t!==void 0&&M.jsx(`span`,{className:`num`,children:t}),i&&M.jsx(`b`,{className:`mark`,children:s?k(`✓ Correct`,`✓ 정답`):k(`✗ Not correct`,`✗ 오답`)})]}),M.jsx(py,{text:e.prompt}),e.code&&M.jsx(`pre`,{children:M.jsx(`code`,{className:`hljs`,dangerouslySetInnerHTML:{__html:dy(e.code)}})}),c&&!/select all|모두 고르/i.test(e.prompt)&&M.jsx(`p`,{className:`small`,children:k(`Select all that apply.`,`해당하는 것을 모두 고르세요.`)}),e.options?e.options.map((t,n)=>M.jsxs(`label`,{className:`option ${i&&e.correct.includes(n)?`key`:``}`,children:[M.jsx(`input`,{type:c?`checkbox`:`radio`,name:e.id,checked:l.includes(n),onChange:()=>r?.(c?l.includes(n)?l.filter(e=>e!==n):[...l,n]:[n])}),M.jsx(py,{inline:!0,text:t}),i&&e.correct.includes(n)&&M.jsx(`span`,{className:`ans`,children:k(`correct answer`,`정답`)})]},n)):M.jsxs(`label`,{className:`number`,children:[k(`Your answer`,`답`),M.jsx(`input`,{type:`text`,autoComplete:`off`,autoCapitalize:`off`,autoCorrect:`off`,enterKeyHint:`done`,spellCheck:!1,value:typeof n==`string`?n:``,onChange:e=>r?.(e.target.value)}),e.unit,i&&!s&&M.jsxs(`span`,{className:`ans`,children:[k(`correct answer`,`정답`),`: `,C(e.answer),` `,e.unit]})]}),i&&M.jsxs(`div`,{className:`why`,children:[M.jsx(py,{text:e.why}),a&&M.jsxs(`button`,{type:`button`,className:`link`,onClick:()=>a({page:`lesson`,id:e.lesson}),children:[k(`Review lesson`,`레슨 복습`),`: `,un.get(e.lesson).lesson.title]})]}),M.jsx(oi,{root:o,label:`Listen to this question`})]})}function _y({end:e,onEnd:t}){let[n,r]=g.useState(Date.now()),i=g.useRef(t);i.current=t,g.useEffect(()=>{let e=setInterval(()=>r(Date.now()),500);return()=>clearInterval(e)},[]);let a=Math.max(0,e-n);g.useEffect(()=>{a===0&&i.current()},[a]);let o=Math.ceil(a/1e3);return M.jsxs(`span`,{className:o<300?`timer low`:`timer`,role:`timer`,children:[k(``,`남은 시간 `),Math.floor(o/60),`:`,String(o%60).padStart(2,`0`),k(` left`,``)]})}function vy({id:e,progress:t,review:n,go:r,start:i,respond:a,finish:o,abandon:s}){let c=hn.get(e),l=t.active?.spec===e?t.active:null,u=g.useMemo(()=>l?my(l):[],[l?.seed,l?.ids,ue()]),d=g.useMemo(()=>n?my(n.attempt):[],[n,ue()]),[f,p]=g.useState(!1),m=g.useRef(0);if(l){let e=u.filter(e=>{let t=l.responses[e.id];return Array.isArray(t)?t.length>0:!!t?.trim()}).length,t=()=>{if(m.current===l.startedAt)return;m.current=l.startedAt,p(!1);let e=function(e,t,n,r){let i=n.filter(e=>w(e,t.responses[e.id])).length,a=i/n.length;return{score:a,right:i,total:n.length,passed:a>=e.pass-1e-9,at:r,ids:t.ids,timedOut:e.minutes?r>=t.startedAt+e.minutes*6e4:void 0}}(c,l,u,Date.now());o(e,{attempt:l,result:e})};return M.jsxs(`article`,{children:[M.jsxs(`header`,{className:`sticky`,children:[M.jsx(`h1`,{children:c.title}),M.jsx(`span`,{children:k(`${e} of ${u.length} answered`,`${u.length}문제 중 ${e}문제 답함`)}),c.minutes&&M.jsx(_y,{end:l.startedAt+c.minutes*6e4,onEnd:t})]}),u.map((e,t)=>M.jsx(gy,{q:e,n:t+1,res:l.responses[e.id],onChange:t=>a(e.id,t)},e.id)),M.jsx(`div`,{className:`actions`,children:f&&e<u.length?M.jsxs(M.Fragment,{children:[M.jsx(`p`,{role:`alert`,children:k(`${u.length-e} question${u.length-e>1?`s are`:` is`} unanswered and will count as wrong.`,`답하지 않은 ${u.length-e}문제는 오답으로 처리됩니다.`)}),M.jsx(`button`,{className:`primary`,onClick:t,children:k(`Submit anyway`,`그대로 제출`)}),M.jsx(`button`,{onClick:()=>p(!1),children:k(`Keep working`,`계속 풀기`)})]}):M.jsx(`button`,{className:`primary`,onClick:()=>e<u.length?p(!0):t(),children:k(`Submit for grading`,`채점 받기`)})})]})}if(n){let{result:a}=n,o=rn.find(t=>`quiz-${t.id}`===e),s=a.passed?e===`final`?{label:k(`Get your certificate`,`수료증 받기`),route:{page:`certificate`}}:e===`midterm`?{label:k(`Start module 5`,`모듈 5 시작`),route:{page:`lesson`,id:rn[4].lessons[0].id}}:o.n===4&&!ve(t,`midterm`)?{label:k(`Go to the midterm`,`중간시험으로 가기`),route:{page:`assess`,id:`midterm`}}:o.n===8?{label:k(`Go to the final exam`,`기말시험으로 가기`),route:{page:`assess`,id:`final`}}:{label:k(`Start module ${o.n+1}`,`모듈 ${o.n+1} 시작`),route:{page:`lesson`,id:rn[o.n].lessons[0].id}}:null,l=[...new Set(d.filter(e=>!w(e,n.attempt.responses[e.id])).map(e=>e.lesson))].sort();return M.jsxs(`article`,{children:[M.jsx(`h1`,{children:c.title}),M.jsxs(`div`,{className:`verdict ${a.passed?`good`:`bad`}`,role:`status`,children:[M.jsx(`b`,{children:a.passed?k(`✓ Pass`,`✓ 통과`):k(`✗ Not passed yet`,`✗ 아직 통과하지 못했습니다`)}),M.jsxs(`span`,{children:[k(`${a.right} of ${a.total} correct (${hy(a.score)}). You need ${hy(c.pass)}.`,`${a.total}문제 중 ${a.right}문제 정답 (${hy(a.score)}). 통과 기준은 ${hy(c.pass)}입니다.`),a.timedOut?k(` Time ran out, so the exam was submitted as it was.`,` 시간이 끝나 그 상태로 제출되었습니다.`):``]})]}),!a.passed&&l.length>0&&M.jsxs(`div`,{children:[M.jsx(`h2`,{children:k(`Review before you retry`,`다시 도전하기 전에 복습할 레슨`)}),M.jsx(`ul`,{children:l.map(e=>M.jsx(`li`,{children:M.jsx(`button`,{className:`link`,onClick:()=>r({page:`lesson`,id:e}),children:un.get(e).lesson.title})},e))})]}),M.jsxs(`div`,{className:`actions`,children:[s&&M.jsx(`button`,{className:`primary`,onClick:()=>r(s.route),children:s.label}),M.jsx(`button`,{className:s?``:`primary`,onClick:i,children:k(`Try again with new questions`,`새 문제로 다시 도전`)})]}),M.jsx(`h2`,{children:k(`Your answers`,`내 답안`)}),d.map((e,t)=>M.jsx(gy,{q:e,n:t+1,res:n.attempt.responses[e.id],reveal:!0,go:r},e.id))]})}let h=Math.ceil(c.pass*vn(c)-1e-9),_=t.active,v=t.results[e]??[],y=A(t,e);return M.jsxs(`article`,{children:[M.jsx(`h1`,{children:c.title}),M.jsxs(`ul`,{className:`facts`,children:[M.jsxs(`li`,{children:[k(``,`총 `),M.jsx(`b`,{children:vn(c)}),k(` questions: concepts, numeric and shape problems, and PyTorch multiple choice`,`문제: 개념, 숫자와 shape 계산, PyTorch 객관식`)]}),M.jsxs(`li`,{children:[M.jsx(`b`,{children:hy(c.pass)}),k(` to pass (${h} correct)`,` 이상이면 통과 (${h}문제 정답)`)]}),M.jsx(`li`,{children:c.minutes?M.jsxs(M.Fragment,{children:[M.jsx(`b`,{children:k(`${c.minutes} minutes.`,`제한 시간 ${c.minutes}분.`)}),` `,k(`The clock keeps running if you leave or close the app.`,`다른 화면으로 가거나 앱을 닫아도 시간은 계속 흐릅니다.`)]}):M.jsxs(M.Fragment,{children:[M.jsx(`b`,{children:k(`No time limit.`,`시간 제한 없음.`)}),` `,k(`You can leave and come back.`,`나갔다가 돌아와도 됩니다.`)]})}),M.jsxs(`li`,{children:[M.jsx(`b`,{children:k(`Unlimited attempts`,`횟수 제한 없음`)}),k(`, with new questions preferred each time`,`, 매번 새로운 문제를 우선 출제`)]}),M.jsx(`li`,{children:k(`“Select all” questions need exactly the right set. Paper and a calculator are welcome.`,`“모두 고르세요” 문제는 정답을 정확히 모두 골라야 합니다. 종이와 계산기를 써도 됩니다.`)})]}),y!==null&&M.jsxs(`p`,{children:[k(`Best score so far`,`지금까지 최고 점수`),`: `,M.jsx(`b`,{children:hy(y)}),k(` in ${v.length} attempt${v.length>1?`s`:``}.`,` (${v.length}회 응시).`),` `,ve(t,e)?k(`You have already passed.`,`이미 통과했습니다.`):``]}),_n(t,e)?_?M.jsxs(`div`,{className:`banner`,children:[M.jsxs(`p`,{children:[k(`You have an unfinished attempt`,`끝내지 않은 시험이 있습니다`),`: `,hn.get(_.spec)?.title,`.`]}),M.jsx(`button`,{className:`primary`,onClick:()=>r({page:`assess`,id:_.spec}),children:k(`Continue it`,`이어서 하기`)}),` `,M.jsx(`button`,{onClick:s,children:k(`Discard it`,`버리기`)})]}):M.jsx(`button`,{className:`primary`,onClick:i,children:k(`Start`,`시작`)}):M.jsx(`p`,{children:k(`This is still locked.`,`아직 잠겨 있습니다.`)})]})}function yy({moduleId:e}){let t=rn.find(t=>t.id===e),n=an[e].filter(e=>e.kind===`numeric`),[r,i]=g.useState(0),[a,o]=g.useState(()=>Date.now()>>>0),[s,c]=g.useState(void 0),[l,u]=g.useState(!1),[d,f]=g.useState({right:0,total:0}),p=g.useMemo(()=>S(ln(n[r%n.length].id),a),[r,a,n.length,e,ue()]),m=()=>{u(!0),f(e=>({right:e.right+Number(w(p,s)),total:e.total+1}))};return M.jsxs(`article`,{children:[M.jsxs(`h1`,{children:[k(`Practice`,`연습`),`: `,t.title]}),M.jsxs(`p`,{children:[k(`Problems with new numbers every time. Nothing here affects your grade.`,`매번 새로운 숫자로 문제가 나옵니다. 성적에는 반영되지 않습니다.`),` `,d.total>0&&M.jsx(`b`,{children:k(`${d.right} of ${d.total} correct so far.`,`지금까지 ${d.total}문제 중 ${d.right}문제 정답.`)})]}),M.jsxs(`form`,{onSubmit:e=>{e.preventDefault(),l?(i(r+1),o(a+1),c(void 0),u(!1)):typeof s==`string`&&s.trim()&&m()},children:[M.jsx(gy,{q:p,res:s,onChange:l?void 0:c,reveal:l},`${r}-${a}`),M.jsx(`div`,{className:`actions`,children:M.jsx(`button`,{className:`primary`,disabled:!l&&!(typeof s==`string`&&s.trim()),children:l?k(`Next problem`,`다음 문제`):k(`Check`,`확인`)})})]})]})}var by=({label:e,value:t,min:n,max:r,step:i=1,onChange:a,show:o,disabled:s})=>M.jsxs(`label`,{className:`slider`,children:[M.jsx(`span`,{children:e}),M.jsx(`input`,{type:`range`,min:n,max:r,step:i,value:t,disabled:s,"aria-valuetext":o,onChange:e=>a(Number(e.target.value))}),M.jsx(`output`,{children:o??t})]});function xy({label:e,value:t,options:n,onChange:r,disabled:i}){return M.jsxs(`div`,{className:`seg`,role:`group`,"aria-label":e,children:[M.jsx(`span`,{className:`seg-label`,children:e}),n.map(([e,n])=>M.jsx(`button`,{type:`button`,"aria-pressed":e===t,disabled:i,onClick:()=>r(e),children:n},String(e)))]})}var Sy=({label:e,checked:t,onChange:n,disabled:r})=>M.jsxs(`label`,{className:`check`,children:[M.jsx(`input`,{type:`checkbox`,checked:t,disabled:r,onChange:e=>n(e.target.checked)}),e]}),Cy=g.createContext({});function wy({title:e,controls:t,children:n,note:r}){let{goal:i,restart:a}=g.useContext(Cy);return M.jsxs(`section`,{className:`lab`,"aria-label":k(`Interactive lab: ${e}`,`실습: ${e}`),children:[M.jsxs(`header`,{children:[M.jsx(`span`,{className:`lab-tag`,children:k(`Lab`,`실습`)}),M.jsx(`h3`,{children:e}),a&&M.jsx(`button`,{type:`button`,className:`restart`,onClick:a,children:k(`Start over`,`처음부터`)})]}),i&&M.jsxs(`p`,{className:`lab-goal`,children:[M.jsx(`b`,{children:k(`Purpose`,`목적`)}),` `,M.jsx(`span`,{children:i})]}),M.jsx(`div`,{className:`lab-controls`,children:t}),M.jsx(`div`,{className:`lab-body`,children:n}),r&&M.jsx(`p`,{className:`lab-note`,"aria-live":`polite`,children:r})]})}var $=({label:e,value:t})=>M.jsxs(`div`,{className:`stat`,children:[M.jsx(`b`,{children:t}),M.jsx(`span`,{children:e})]}),Ty=({rows:e,max:t=1,fmt:n=e=>e.toFixed(2)})=>M.jsx(`div`,{className:`bars`,children:e.map((e,r)=>M.jsxs(`div`,{className:e.muted?`bar muted`:`bar`,children:[M.jsx(`span`,{children:e.label}),M.jsx(`div`,{children:M.jsx(`i`,{style:{width:`${Math.min(100,100*e.value/t)}%`}})}),M.jsx(`output`,{children:n(e.value)})]},r))}),Ey=(e,t=1)=>{let n=Math.min(1,Math.abs(e)/t)*85;return`color-mix(in srgb, var(${e<0?`--s1`:`--s2`}) ${n.toFixed(0)}%, var(--neutral))`};function e2(e){let t=[`B`,`KiB`,`MiB`,`GiB`,`TiB`],n=0;for(;e>=1024&&n<t.length-1;)e/=1024,n++;return`${e>=100?e.toFixed(0):+e.toFixed(e>=10?1:2)} ${t[n]}`}var t2=({x:e,y:t,color:n,label:r,r:i=78})=>{let[a,o]=[100+e*i,100-t*i],s=Math.atan2(o-100,a-100),c=Math.min(9,i*.7),l=[2.6,-2.6].map(e=>`${a+c*Math.cos(s+e)},${o+c*Math.sin(s+e)}`),u=Math.max(i,24)+11;return M.jsxs(`g`,{children:[M.jsx(`line`,{x1:100,y1:100,x2:a,y2:o,stroke:n,strokeWidth:2.5}),M.jsx(`polygon`,{points:`${a},${o} ${l.join(` `)}`,fill:n}),M.jsx(`text`,{x:100+u*Math.cos(s),y:100+u*Math.sin(s)+4,textAnchor:Math.cos(s)<-.3?`end`:Math.cos(s)>.3?`start`:`middle`,children:r})]})},n2=[{t:`cat`,deg:20,v:10},{t:`sat`,deg:110,v:4},{t:`mat`,deg:50,v:8},{t:`the`,deg:230,v:0}],r2=12,i2=(e,t=1)=>[t*Math.cos(e*Math.PI/180),t*Math.sin(e*Math.PI/180)];function a2(){let[e,t]=g.useState(80),[n,r]=g.useState(3),[i,a]=g.useState(n2.map(()=>!0)),{weights:o,out:s}=xe(i2(e,n),n2.map(e=>i2(e.deg)),n2.map(e=>[e.v]),i);return M.jsxs(wy,{title:k(`Turn the query`,`Query 돌려 보기`),controls:M.jsxs(M.Fragment,{children:[M.jsx(by,{label:k(`Query direction`,`Query 방향`),value:e,min:0,max:359,onChange:t,show:`${e}°`}),M.jsx(by,{label:k(`Query length`,`Query 길이`),value:n,min:.5,max:r2,step:.5,onChange:r}),M.jsx(`span`,{className:`seg-label`,children:k(`Visible tokens`,`보이는 token`)}),n2.map((e,t)=>M.jsx(Sy,{label:e.t,checked:i[t],onChange:e=>{let n=i.map((n,r)=>r===t?e:n);n.some(Boolean)&&a(n)}},e.t))]}),note:k(`At least one token stays visible. The query arrow has its own scale: it reaches the circle at length ${r2}. Every key has length 1. The directions are chosen by hand for this example.`,`Token은 적어도 하나는 켜져 있어야 합니다. Query 화살표는 눈금이 따로 있어서 길이 ${r2}에서 원에 닿습니다. Key의 길이는 모두 1입니다. 방향은 이 예시를 위해 직접 정한 것입니다.`),children:[M.jsxs(`svg`,{viewBox:`-20 -5 240 210`,role:`img`,"aria-label":k(`Query and key vectors`,`Query와 key 벡터`),children:[M.jsx(`circle`,{cx:100,cy:100,r:78,className:`guide`}),M.jsx(`line`,{x1:100,y1:100,x2:100+78*i2(e)[0],y2:100-78*i2(e)[1],className:`aim`}),n2.map((e,t)=>i[t]&&M.jsx(t2,{x:i2(e.deg)[0],y:i2(e.deg)[1],color:`var(--s1)`,label:e.t},e.t)),M.jsx(t2,{x:i2(e)[0],y:i2(e)[1],color:`var(--s2)`,label:`query`,r:78*n/r2})]}),M.jsxs(`div`,{children:[M.jsx(`h4`,{children:`Attention weights`}),M.jsx(Ty,{rows:n2.map((e,t)=>({label:`${e.t} (v = ${e.v})`,value:o[t],muted:!i[t]}))}),M.jsx(`div`,{className:`stats`,children:M.jsx($,{label:k(`output: each weight times its value v, added up`,`출력: 각 weight에 자기 value v를 곱해 모두 더한 값`),value:s[0].toFixed(2)})})]})]})}var o2=[1,0,1,2],s2=-1,c2=3,l2={words:[`cat`,`sat`,`mat`],K:[[1,1,1,1],[0,1,2,0],[2,0,0,-1]],V:[[10,0],[0,10],[5,5]]},u2=e=>String(e).replace(`-`,`−`);function d2(){let[e,t]=g.useState(0),[n,r]=g.useState(o2),{words:i,K:a,V:o}=l2,s=e+1,c=i[e],l=a.map(e=>ye(n,e)),u=Math.sqrt(n.length),d=l.map(e=>e/u),f=d.map(Math.exp),p=f.reduce((e,t)=>e+t,0),{weights:m,out:h}=xe(n,a,o),_=(n,r)=>M.jsxs(`tr`,{className:n===e?`sel`:``,onClick:()=>t(n),children:[M.jsx(`th`,{children:M.jsxs(`button`,{type:`button`,"aria-pressed":n===e,children:[n+1,` `,i[n]]})}),r]},n),v=(e,t)=>e.map((e,n)=>M.jsx(`td`,{className:`cell ${t}`,children:u2(e)},t+n)),y=e=>e<0?`(${e})`:e,b=(e,t)=>M.jsx(`button`,{type:`button`,disabled:t>0?n[e]>=c2:n[e]<=s2,onClick:()=>r(n.map((n,r)=>r===e?n+t:n)),"aria-label":t>0?k(`Raise number ${e+1} of q`,`q의 ${e+1}번째 숫자 올리기`):k(`Lower number ${e+1} of q`,`q의 ${e+1}번째 숫자 내리기`),children:t>0?`+`:`−`}),x=a.findIndex(e=>e.every((e,t)=>e===n[t]));return M.jsxs(wy,{title:k(`The equation as a picture`,`그림으로 보는 수식`),controls:M.jsx(xy,{label:k(`Make q the same as the key of`,`q를 이 token의 key와 같게`),value:x,options:i.map((e,t)=>[t,e]),onChange:e=>{r(a[e]),t(e)}}),note:k(`In a real model, q is worked out from the token that is asking. Here you set it by hand, and the keys and values are made up. The numbers are rounded, so the last digit can differ if you add them up yourself.`,`실제 모델에서는 묻는 token에서 q를 계산합니다. 여기서는 직접 정하며, key와 value는 지어낸 값입니다. 반올림한 숫자이므로 직접 더해 보면 마지막 자리가 다를 수 있습니다.`),children:[M.jsxs(`div`,{className:`step`,children:[M.jsxs(`table`,{className:`mx`,children:[M.jsx(`thead`,{children:M.jsxs(`tr`,{children:[M.jsx(`th`,{}),M.jsx(`th`,{colSpan:4,children:k(`change q (1 × 4)`,`q (1 × 4) 바꾸기`)})]})}),M.jsx(`tbody`,{children:M.jsxs(`tr`,{className:`dial`,children:[M.jsx(`th`,{children:`q`}),n.map((e,t)=>M.jsxs(`td`,{children:[b(t,1),M.jsx(`output`,{className:`cell q`,children:u2(e)}),b(t,-1)]},t))]})}),M.jsx(`thead`,{children:M.jsxs(`tr`,{children:[M.jsx(`th`,{}),M.jsx(`th`,{colSpan:4,children:k(`keys K (3 × 4)`,`keys K (3 × 4)`)}),M.jsxs(`th`,{children:[`q · k`,M.jsx(`sub`,{children:`i`})]}),M.jsxs(`th`,{children:[`÷ √4 = s`,M.jsx(`sub`,{children:`i`})]})]})}),M.jsx(`tbody`,{children:a.map((e,t)=>_(t,M.jsxs(M.Fragment,{children:[v(e,`k`),M.jsx(`td`,{children:u2(l[t])}),M.jsx(`td`,{className:`cell`,children:u2(d[t])})]})))})]}),M.jsxs(`div`,{className:`sums`,children:[M.jsx(`h4`,{children:k(`1. Score: how well does the query match this key?`,`1. Score: query가 이 key와 얼마나 잘 맞을까요?`)}),M.jsx(`p`,{children:k(`Multiply each query number by the key number in the same column. Add the results, then divide by √4 = 2.`,`Query의 각 숫자를 같은 열에 있는 key의 숫자와 곱합니다. 결과를 모두 더한 뒤 √4 = 2로 나눕니다.`)}),M.jsx(py,{text:`$$
+Please report this to https://github.com/markedjs/marked.`;if(e){let e=`<p>An error occurred:</p><pre>`+m0(i,!0)+`</pre>`;return t?Promise.resolve(e):e}try{r.message=i}catch{}if(t)return Promise.reject(r);throw r}}},Z=new ly;function Q(e,t){return Z.parse(e,t)}Q.options=Q.setOptions=function(e){return Z.setOptions(e),Q.defaults=Z.defaults,yh(Q.defaults),Q},Q.getDefaults=_h,Q.defaults=vh,Q.use=function(...e){return Z.use(...e),Q.defaults=Z.defaults,yh(Q.defaults),Q},Q.walkTokens=function(e,t){return Z.walkTokens(e,t)},Q.parseInline=function(e,t){return Z.parseInline(e,t)},Q.Parser=ry,Q.parser=ry.parse,Q.Renderer=ty,Q.TextRenderer=ny,Q.Lexer=Ev,Q.lexer=Ev.lex,Q.Tokenizer=wv,Q.Hooks=iy,Q.parse=Q,Q.options,Q.setOptions,Q.walkTokens,Q.parseInline,ry.parse,Ev.lex,si.registerLanguage(`python`,function(e){let t=e.regex,n=/[\p{XID_Start}_]\p{XID_Continue}*/u,r=t.concat(n,`(?:`,/[ \t]*\.[ \t]*/,n,`)*`),i=t.concat(/[ \t]*/,t.either(t.concat(/(?:\.[ \t]*)*/,r,/[ \t]+/),/(?:\.[ \t]*)+/),/import\b/),a=`and.as.assert.async.await.break.case.class.continue.def.del.elif.else.except.finally.for.from.global.if.import.in.is.lambda.lazy.match.nonlocal|10.not.or.pass.raise.return.try.while.with.yield`.split(`.`),o={$pattern:/[A-Za-z]\w+|__\w+__/,keyword:a,built_in:`__import__.abs.aiter.all.anext.any.ascii.bin.bool.breakpoint.bytearray.bytes.callable.chr.classmethod.compile.complex.delattr.dict.dir.divmod.enumerate.eval.exec.filter.float.format.frozendict.frozenset.getattr.globals.hasattr.hash.help.hex.id.input.int.isinstance.issubclass.iter.len.list.locals.map.max.memoryview.min.next.object.oct.open.ord.pow.print.property.range.repr.reversed.round.sentinel.set.setattr.slice.sorted.staticmethod.str.sum.super.tuple.type.vars.zip`.split(`.`),literal:[`__debug__`,`Ellipsis`,`False`,`None`,`NotImplemented`,`True`],type:[`Any`,`Callable`,`Coroutine`,`Dict`,`List`,`Literal`,`Generic`,`Optional`,`Sequence`,`Set`,`Tuple`,`Type`,`Union`]},s={variants:[{match:[/^[ \t]{0,40}/,/>>> /],scope:{2:`meta`}},{match:/^\.\.\. /,scope:`meta`}]},c={className:`subst`,begin:/\{/,end:/\}/,keywords:o,illegal:/#/},l={begin:/:/,end:/(?=\})/,contains:[]},u={begin:/\{/,end:/\}/,keywords:o,contains:[]},d={begin:/\(/,end:/\)/,keywords:o,contains:[]},f={begin:/\[/,end:/\]/,keywords:o,contains:[]},p={begin:/\{\{/,relevance:0},m={begin:/\\[^{]/},h={begin:/\\N\{[^{}\n]*\}/},g={className:`string`,contains:[e.BACKSLASH_ESCAPE],variants:[{begin:/([uU]|[bB]|[rR]|[bB][rR]|[rR][bB])?'''/,end:/'''/,contains:[e.BACKSLASH_ESCAPE,s],relevance:10},{begin:/([uU]|[bB]|[rR]|[bB][rR]|[rR][bB])?"""/,end:/"""/,contains:[e.BACKSLASH_ESCAPE,s],relevance:10},{begin:/[fFtT]'''/,end:/'''/,contains:[h,m,s,p,c]},{begin:/[fFtT]"""/,end:/"""/,contains:[h,m,s,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])'''/,end:/'''/,contains:[m,s,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])"""/,end:/"""/,contains:[m,s,p,c]},{begin:/([uU]|[rR])'/,end:/'/,relevance:10},{begin:/([uU]|[rR])"/,end:/"/,relevance:10},{begin:/([bB]|[bB][rR]|[rR][bB])'/,end:/'/},{begin:/([bB]|[bB][rR]|[rR][bB])"/,end:/"/},{begin:/[fFtT]'/,end:/'/,contains:[h,m,p,c]},{begin:/[fFtT]"/,end:/"/,contains:[h,m,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])'/,end:/'/,contains:[m,p,c]},{begin:/([fFtT][rR]|[rR][fFtT])"/,end:/"/,contains:[m,p,c]},e.APOS_STRING_MODE,e.QUOTE_STRING_MODE]},_=`[0-9](_?[0-9])*`,v=`(\\b(${_}))?\\.(${_})|\\b(${_})\\.`,y=`\\b|${a.join(`|`)}`,b={className:`number`,relevance:0,variants:[{begin:`(\\b(${_})|(${v}))[eE][+-]?(${_})[jJ]?(?=${y})`},{begin:`(${v})[jJ]?`},{begin:`\\b([1-9](_?[0-9])*|0+(_?0)*)[lLjJ]?(?=${y})`},{begin:`\\b0[bB](_?[01])+[lL]?(?=${y})`},{begin:`\\b0[oO](_?[0-7])+[lL]?(?=${y})`},{begin:`\\b0[xX](_?[0-9a-fA-F])+[lL]?(?=${y})`},{begin:`\\b(${_})[jJ](?=${y})`}]},x={className:`comment`,begin:t.lookahead(/# type:/),end:/$/,keywords:o,contains:[{begin:/# type:/},{begin:/#/,end:/\b\B/,endsWithParent:!0}]},S={className:`params`,variants:[{className:``,begin:/\(\s*\)/,skip:!0},{begin:/\(/,end:/\)/,excludeBegin:!0,excludeEnd:!0,keywords:o,contains:[`self`,s,b,g,e.HASH_COMMENT_MODE]}]};return l.contains=[c,b],d.contains=[`self`,f,u,g,b,s],f.contains=[`self`,d,u,g,b,s],u.contains=[`self`,d,f,g,b,s],c.contains=[l,d,f,u,g,b,s],{name:`Python`,aliases:[`py`,`gyp`,`ipython`],unicodeRegex:!0,keywords:o,illegal:/(<\/|\?)|=>/,contains:[s,b,{scope:`variable.language`,match:/\bself\b/},{beginKeywords:`if`,relevance:0},{match:/\bor\b/,scope:`keyword`},{begin:t.either(/\bimport\b/,t.concat(/\bfrom\b/,t.lookahead(i))),end:/$/,keywords:`from import as`,contains:[e.HASH_COMMENT_MODE]},{match:[/\./,n,/(?=\s*\()/],scope:{2:`title.function.invoke`}},{match:[/\./,n,/(?!\s*[\(\[])/],scope:{2:`property`}},g,x,e.HASH_COMMENT_MODE,{match:[/\bdef/,/\s+/,n],scope:{1:`keyword`,3:`title.function`},contains:[S]},{variants:[{match:[/\bclass/,/\s+/,n,/\s*/,/\(\s*/,n,/\s*\)/]},{match:[/\bclass/,/\s+/,n]}],scope:{1:`keyword`,3:`title.class`,6:`title.class.inherited`}},{className:`meta`,begin:/^[\t ]*@/,end:/(?=#)|$/,contains:[b,S,g]}]}});var uy=(e,t)=>gh.renderToString(e,{displayMode:t,throwOnError:!0,strict:!1}),dy=e=>si.highlight(e,{language:`python`}).value,fy=new ly({extensions:[{name:`shapes`,level:`block`,start:e=>e.indexOf(`@shapes `),tokenizer(e){let t=/^@shapes (.+)(?:\n|$)/.exec(e);return t?{type:`shapes`,raw:t[0],text:t[1]}:void 0},renderer:e=>(e=>`<div class="shapes" aria-hidden="true">${e.split(` ; `).map(e=>{let t=/^\$(.+)\$ (\d+)x(\d+) ([a-z])(?:@(\w+))?(?: \| (.+))?$/.exec(e.trim());return t?{tex:t[1],rows:+t[2],cols:+t[3],color:t[4],on:t[5]??``,size:t[6]??``}:{op:e.trim()}}).map(e=>`op`in e?`<span class="op">${e.op.replace(/^\$(.+)\$$/,(e,t)=>uy(t,!1))}</span>`:`<span class="shape"><b>${uy(e.tex,!1)}</b><span class="cells-${e.color}" style="grid-template-columns:repeat(${e.cols},1fr)">${Array.from({length:e.rows*e.cols},(t,n)=>`<i${((e,t,n,r)=>!e||(e===`diag`?t===n:e===`tril`?n<=t:e===`perm`?n===(t+1)%r:e===`pairs`?(n>>1)%2==0:e[0]===`r`?t===e.slice(1)-1:n===e.slice(1)-1))(e.on,Math.floor(n/e.cols),n%e.cols,e.rows)?``:` class="off"`}></i>`).join(``)}</span><small>${e.size?uy(e.size,!1):``}</small></span>`).join(``)}</div>`)(e.text)},{name:`mathBlock`,level:`block`,start:e=>e.indexOf(`$$`),tokenizer(e){let t=/^\$\$([\s\S]+?)\$\$(?:\n|$)/.exec(e);return t?{type:`mathBlock`,raw:t[0],text:t[1].trim()}:void 0},renderer:e=>`<div class="math">${uy(e.text,!0)}</div>`},{name:`mathInline`,level:`inline`,start:e=>e.indexOf(`$`),tokenizer(e){let t=/^\$(?!\s|\$)((?:\\.|[^$\\\n])+?)\$(?!\d)/.exec(e);return t?{type:`mathInline`,raw:t[0],text:t[1]}:void 0},renderer:e=>uy(e.text,!1)}],renderer:{codespan:({text:e})=>e.length<=20&&`<code class="short">${e.replace(/&/g,`&amp;`).replace(/</g,`&lt;`).replace(/>/g,`&gt;`)}</code>`,code:({text:e,lang:t})=>t===`python`&&`<pre><code class="hljs">${dy(e)}</code></pre>`}}),py=g.memo(function({text:e,inline:t}){let n=g.useMemo(()=>t?(e=>fy.parseInline(e,{async:!1}))(e):(e=>fy.parse(e,{async:!1}))(e),[e,t]);return t?M.jsx(`span`,{dangerouslySetInnerHTML:{__html:n}}):M.jsx(`div`,{className:`prose`,dangerouslySetInnerHTML:{__html:n}})}),my=e=>e.ids.map(t=>S(ln(t),e.seed)),hy=e=>`${Math.floor(100*e+1e-9)}%`;function gy({q:e,n:t,res:n,onChange:r,reveal:i,go:a}){let o=g.useRef(null),s=i&&w(e,n),c=(e.correct?.length??0)>1,l=Array.isArray(n)?n:[];return M.jsxs(`fieldset`,{ref:o,className:`question ${i?s?`right`:`wrong`:``}`,disabled:!r,children:[M.jsxs(`legend`,{children:[t!==void 0&&M.jsx(`span`,{className:`num`,children:t}),i&&M.jsx(`b`,{className:`mark`,children:s?k(`✓ Correct`,`✓ 정답`):k(`✗ Not correct`,`✗ 오답`)})]}),M.jsx(py,{text:e.prompt}),e.code&&M.jsx(`pre`,{children:M.jsx(`code`,{className:`hljs`,dangerouslySetInnerHTML:{__html:dy(e.code)}})}),c&&!/select all|모두 고르/i.test(e.prompt)&&M.jsx(`p`,{className:`small`,children:k(`Select all that apply.`,`해당하는 것을 모두 고르세요.`)}),e.options?e.options.map((t,n)=>M.jsxs(`label`,{className:`option ${i&&e.correct.includes(n)?`key`:``}`,children:[M.jsx(`input`,{type:c?`checkbox`:`radio`,name:e.id,checked:l.includes(n),onChange:()=>r?.(c?l.includes(n)?l.filter(e=>e!==n):[...l,n]:[n])}),M.jsx(py,{inline:!0,text:t}),i&&e.correct.includes(n)&&M.jsx(`span`,{className:`ans`,children:k(`correct answer`,`정답`)})]},n)):M.jsxs(`label`,{className:`number`,children:[k(`Your answer`,`답`),M.jsx(`input`,{type:`text`,autoComplete:`off`,autoCapitalize:`off`,autoCorrect:`off`,enterKeyHint:`done`,spellCheck:!1,value:typeof n==`string`?n:``,onChange:e=>r?.(e.target.value)}),e.unit,i&&!s&&M.jsxs(`span`,{className:`ans`,children:[k(`correct answer`,`정답`),`: `,C(e.answer),` `,e.unit]})]}),i&&M.jsxs(`div`,{className:`why`,children:[M.jsx(py,{text:e.why}),a&&M.jsxs(`button`,{type:`button`,className:`link`,onClick:()=>a({page:`lesson`,id:e.lesson}),children:[k(`Review lesson`,`레슨 복습`),`: `,un.get(e.lesson).lesson.title]})]}),M.jsx(oi,{root:o,label:`Listen to this question`})]})}function _y({end:e,onEnd:t}){let[n,r]=g.useState(Date.now()),i=g.useRef(t);i.current=t,g.useEffect(()=>{let e=setInterval(()=>r(Date.now()),500);return()=>clearInterval(e)},[]);let a=Math.max(0,e-n);g.useEffect(()=>{a===0&&i.current()},[a]);let o=Math.ceil(a/1e3);return M.jsxs(`span`,{className:o<300?`timer low`:`timer`,role:`timer`,children:[k(``,`남은 시간 `),Math.floor(o/60),`:`,String(o%60).padStart(2,`0`),k(` left`,``)]})}function vy({id:e,progress:t,review:n,go:r,start:i,respond:a,finish:o,abandon:s}){let c=hn.get(e),l=t.active?.spec===e?t.active:null,u=g.useMemo(()=>l?my(l):[],[l?.seed,l?.ids,ue()]),d=g.useMemo(()=>n?my(n.attempt):[],[n,ue()]),[f,p]=g.useState(!1),m=g.useRef(0);if(l){let e=u.filter(e=>{let t=l.responses[e.id];return Array.isArray(t)?t.length>0:!!t?.trim()}).length,t=()=>{if(m.current===l.startedAt)return;m.current=l.startedAt,p(!1);let e=function(e,t,n,r){let i=n.filter(e=>w(e,t.responses[e.id])).length,a=i/n.length;return{score:a,right:i,total:n.length,passed:a>=e.pass-1e-9,at:r,ids:t.ids,timedOut:e.minutes?r>=t.startedAt+e.minutes*6e4:void 0}}(c,l,u,Date.now());o(e,{attempt:l,result:e})};return M.jsxs(`article`,{children:[M.jsxs(`header`,{className:`sticky`,children:[M.jsx(`h1`,{children:c.title}),M.jsx(`span`,{children:k(`${e} of ${u.length} answered`,`${u.length}문제 중 ${e}문제 답함`)}),c.minutes&&M.jsx(_y,{end:l.startedAt+c.minutes*6e4,onEnd:t})]}),u.map((e,t)=>M.jsx(gy,{q:e,n:t+1,res:l.responses[e.id],onChange:t=>a(e.id,t)},e.id)),M.jsx(`div`,{className:`actions`,children:f&&e<u.length?M.jsxs(M.Fragment,{children:[M.jsx(`p`,{role:`alert`,children:k(`${u.length-e} question${u.length-e>1?`s are`:` is`} unanswered and will count as wrong.`,`답하지 않은 ${u.length-e}문제는 오답으로 처리됩니다.`)}),M.jsx(`button`,{className:`primary`,onClick:t,children:k(`Submit anyway`,`그대로 제출`)}),M.jsx(`button`,{onClick:()=>p(!1),children:k(`Keep working`,`계속 풀기`)})]}):M.jsx(`button`,{className:`primary`,onClick:()=>e<u.length?p(!0):t(),children:k(`Submit for grading`,`채점 받기`)})})]})}if(n){let{result:a}=n,o=rn.find(t=>`quiz-${t.id}`===e),s=a.passed?e===`final`?{label:k(`Get your certificate`,`수료증 받기`),route:{page:`certificate`}}:e===`midterm`?{label:k(`Start module 5`,`모듈 5 시작`),route:{page:`lesson`,id:rn[4].lessons[0].id}}:o.n===4&&!ve(t,`midterm`)?{label:k(`Go to the midterm`,`중간시험으로 가기`),route:{page:`assess`,id:`midterm`}}:o.n===8?{label:k(`Go to the final exam`,`기말시험으로 가기`),route:{page:`assess`,id:`final`}}:{label:k(`Start module ${o.n+1}`,`모듈 ${o.n+1} 시작`),route:{page:`lesson`,id:rn[o.n].lessons[0].id}}:null,l=[...new Set(d.filter(e=>!w(e,n.attempt.responses[e.id])).map(e=>e.lesson))].sort();return M.jsxs(`article`,{children:[M.jsx(`h1`,{children:c.title}),M.jsxs(`div`,{className:`verdict ${a.passed?`good`:`bad`}`,role:`status`,children:[M.jsx(`b`,{children:a.passed?k(`✓ Pass`,`✓ 통과`):k(`✗ Not passed yet`,`✗ 아직 통과하지 못했습니다`)}),M.jsxs(`span`,{children:[k(`${a.right} of ${a.total} correct (${hy(a.score)}). You need ${hy(c.pass)}.`,`${a.total}문제 중 ${a.right}문제 정답 (${hy(a.score)}). 통과 기준은 ${hy(c.pass)}입니다.`),a.timedOut?k(` Time ran out, so the exam was submitted as it was.`,` 시간이 끝나 그 상태로 제출되었습니다.`):``]})]}),!a.passed&&l.length>0&&M.jsxs(`div`,{children:[M.jsx(`h2`,{children:k(`Review before you retry`,`다시 도전하기 전에 복습할 레슨`)}),M.jsx(`ul`,{children:l.map(e=>M.jsx(`li`,{children:M.jsx(`button`,{className:`link`,onClick:()=>r({page:`lesson`,id:e}),children:un.get(e).lesson.title})},e))})]}),M.jsxs(`div`,{className:`actions`,children:[s&&M.jsx(`button`,{className:`primary`,onClick:()=>r(s.route),children:s.label}),M.jsx(`button`,{className:s?``:`primary`,onClick:i,children:k(`Try again with new questions`,`새 문제로 다시 도전`)})]}),M.jsx(`h2`,{children:k(`Your answers`,`내 답안`)}),d.map((e,t)=>M.jsx(gy,{q:e,n:t+1,res:n.attempt.responses[e.id],reveal:!0,go:r},e.id))]})}let h=Math.ceil(c.pass*vn(c)-1e-9),_=t.active,v=t.results[e]??[],y=A(t,e);return M.jsxs(`article`,{children:[M.jsx(`h1`,{children:c.title}),M.jsxs(`ul`,{className:`facts`,children:[M.jsxs(`li`,{children:[k(``,`총 `),M.jsx(`b`,{children:vn(c)}),k(` questions: concepts, numeric and shape problems, and PyTorch multiple choice`,`문제: 개념, 숫자와 shape 계산, PyTorch 객관식`)]}),M.jsxs(`li`,{children:[M.jsx(`b`,{children:hy(c.pass)}),k(` to pass (${h} correct)`,` 이상이면 통과 (${h}문제 정답)`)]}),M.jsx(`li`,{children:c.minutes?M.jsxs(M.Fragment,{children:[M.jsx(`b`,{children:k(`${c.minutes} minutes.`,`제한 시간 ${c.minutes}분.`)}),` `,k(`The clock keeps running if you leave or close the app.`,`다른 화면으로 가거나 앱을 닫아도 시간은 계속 흐릅니다.`)]}):M.jsxs(M.Fragment,{children:[M.jsx(`b`,{children:k(`No time limit.`,`시간 제한 없음.`)}),` `,k(`You can leave and come back.`,`나갔다가 돌아와도 됩니다.`)]})}),M.jsxs(`li`,{children:[M.jsx(`b`,{children:k(`Unlimited attempts`,`횟수 제한 없음`)}),k(`, with new questions preferred each time`,`, 매번 새로운 문제를 우선 출제`)]}),M.jsx(`li`,{children:k(`“Select all” questions need exactly the right set. Paper and a calculator are welcome.`,`“모두 고르세요” 문제는 정답을 정확히 모두 골라야 합니다. 종이와 계산기를 써도 됩니다.`)})]}),y!==null&&M.jsxs(`p`,{children:[k(`Best score so far`,`지금까지 최고 점수`),`: `,M.jsx(`b`,{children:hy(y)}),k(` in ${v.length} attempt${v.length>1?`s`:``}.`,` (${v.length}회 응시).`),` `,ve(t,e)?k(`You have already passed.`,`이미 통과했습니다.`):``]}),_n(t,e)?_?M.jsxs(`div`,{className:`banner`,children:[M.jsxs(`p`,{children:[k(`You have an unfinished attempt`,`끝내지 않은 시험이 있습니다`),`: `,hn.get(_.spec)?.title,`.`]}),M.jsx(`button`,{className:`primary`,onClick:()=>r({page:`assess`,id:_.spec}),children:k(`Continue it`,`이어서 하기`)}),` `,M.jsx(`button`,{onClick:s,children:k(`Discard it`,`버리기`)})]}):M.jsx(`button`,{className:`primary`,onClick:i,children:k(`Start`,`시작`)}):M.jsx(`p`,{children:k(`This is still locked.`,`아직 잠겨 있습니다.`)})]})}function yy({moduleId:e}){let t=rn.find(t=>t.id===e),n=an[e].filter(e=>e.kind===`numeric`),[r,i]=g.useState(0),[a,o]=g.useState(()=>Date.now()>>>0),[s,c]=g.useState(void 0),[l,u]=g.useState(!1),[d,f]=g.useState({right:0,total:0}),p=g.useMemo(()=>S(ln(n[r%n.length].id),a),[r,a,n.length,e,ue()]),m=()=>{u(!0),f(e=>({right:e.right+Number(w(p,s)),total:e.total+1}))};return M.jsxs(`article`,{children:[M.jsxs(`h1`,{children:[k(`Practice`,`연습`),`: `,t.title]}),M.jsxs(`p`,{children:[k(`Problems with new numbers every time. Nothing here affects your grade.`,`매번 새로운 숫자로 문제가 나옵니다. 성적에는 반영되지 않습니다.`),` `,d.total>0&&M.jsx(`b`,{children:k(`${d.right} of ${d.total} correct so far.`,`지금까지 ${d.total}문제 중 ${d.right}문제 정답.`)})]}),M.jsxs(`form`,{onSubmit:e=>{e.preventDefault(),l?(i(r+1),o(a+1),c(void 0),u(!1)):typeof s==`string`&&s.trim()&&m()},children:[M.jsx(gy,{q:p,res:s,onChange:l?void 0:c,reveal:l},`${r}-${a}`),M.jsx(`div`,{className:`actions`,children:M.jsx(`button`,{className:`primary`,disabled:!l&&!(typeof s==`string`&&s.trim()),children:l?k(`Next problem`,`다음 문제`):k(`Check`,`확인`)})})]})]})}var by=({label:e,value:t,min:n,max:r,step:i=1,onChange:a,show:o,disabled:s})=>M.jsxs(`label`,{className:`slider`,children:[M.jsx(`span`,{children:e}),M.jsx(`input`,{type:`range`,min:n,max:r,step:i,value:t,disabled:s,"aria-valuetext":o,onChange:e=>a(Number(e.target.value))}),M.jsx(`output`,{children:o??t})]});function xy({label:e,value:t,options:n,onChange:r,disabled:i}){return M.jsxs(`div`,{className:`seg`,role:`group`,"aria-label":e,children:[M.jsx(`span`,{className:`seg-label`,children:e}),n.map(([e,n])=>M.jsx(`button`,{type:`button`,"aria-pressed":e===t,disabled:i,onClick:()=>r(e),children:n},String(e)))]})}var Sy=({label:e,checked:t,onChange:n,disabled:r})=>M.jsxs(`label`,{className:`check`,children:[M.jsx(`input`,{type:`checkbox`,checked:t,disabled:r,onChange:e=>n(e.target.checked)}),e]}),Cy=g.createContext({});function wy({title:e,controls:t,children:n,note:r}){let{goal:i,restart:a}=g.useContext(Cy);return M.jsxs(`section`,{className:`lab`,"aria-label":k(`Interactive lab: ${e}`,`실습: ${e}`),children:[M.jsxs(`header`,{children:[M.jsx(`span`,{className:`lab-tag`,children:k(`Lab`,`실습`)}),M.jsx(`h3`,{children:e}),a&&M.jsx(`button`,{type:`button`,className:`restart`,onClick:a,children:k(`Start over`,`처음부터`)})]}),i&&M.jsxs(`p`,{className:`lab-goal`,children:[M.jsx(`b`,{children:k(`Purpose`,`목적`)}),` `,M.jsx(`span`,{children:i})]}),M.jsx(`div`,{className:`lab-controls`,children:t}),M.jsx(`div`,{className:`lab-body`,children:n}),r&&M.jsx(`p`,{className:`lab-note`,"aria-live":`polite`,children:r})]})}var $=({label:e,value:t})=>M.jsxs(`div`,{className:`stat`,children:[M.jsx(`b`,{children:t}),M.jsx(`span`,{children:e})]}),Ty=({rows:e,max:t=1,fmt:n=e=>e.toFixed(2)})=>M.jsx(`div`,{className:`bars`,children:e.map((e,r)=>M.jsxs(`div`,{className:e.muted?`bar muted`:`bar`,children:[M.jsx(`span`,{children:e.label}),M.jsx(`div`,{children:M.jsx(`i`,{style:{width:`${Math.min(100,100*e.value/t)}%`}})}),M.jsx(`output`,{children:n(e.value)})]},r))}),Ey=(e,t=1)=>{let n=Math.min(1,Math.abs(e)/t)*85;return`color-mix(in srgb, var(${e<0?`--s1`:`--s2`}) ${n.toFixed(0)}%, var(--neutral))`};function e2(e){let t=[`B`,`KiB`,`MiB`,`GiB`,`TiB`],n=0;for(;e>=1024&&n<t.length-1;)e/=1024,n++;return`${e>=100?e.toFixed(0):+e.toFixed(e>=10?1:2)} ${t[n]}`}var t2=({x:e,y:t,color:n,label:r,r:i=78})=>{let[a,o]=[100+e*i,100-t*i],s=Math.atan2(o-100,a-100),c=Math.min(9,i*.7),l=[2.6,-2.6].map(e=>`${a+c*Math.cos(s+e)},${o+c*Math.sin(s+e)}`),u=Math.max(i,24)+11;return M.jsxs(`g`,{children:[M.jsx(`line`,{x1:100,y1:100,x2:a,y2:o,stroke:n,strokeWidth:2.5}),M.jsx(`polygon`,{points:`${a},${o} ${l.join(` `)}`,fill:n}),M.jsx(`text`,{x:100+u*Math.cos(s),y:100+u*Math.sin(s)+4,textAnchor:Math.cos(s)<-.3?`end`:Math.cos(s)>.3?`start`:`middle`,children:r})]})},n2=[{t:`cat`,deg:20,v:10},{t:`sat`,deg:110,v:4},{t:`mat`,deg:50,v:8},{t:`the`,deg:230,v:0}],r2=12,i2=(e,t=1)=>[t*Math.cos(e*Math.PI/180),t*Math.sin(e*Math.PI/180)];function a2(){let[e,t]=g.useState(80),[n,r]=g.useState(3),[i,a]=g.useState(n2.map(()=>!0)),{weights:o,out:s}=xe(i2(e,n),n2.map(e=>i2(e.deg)),n2.map(e=>[e.v]),i);return M.jsxs(wy,{title:k(`Turn the query`,`Query 돌려 보기`),controls:M.jsxs(M.Fragment,{children:[M.jsx(by,{label:k(`Query direction`,`Query 방향`),value:e,min:0,max:359,onChange:t,show:`${e}°`}),M.jsx(by,{label:k(`Query length`,`Query 길이`),value:n,min:.5,max:r2,step:.5,onChange:r}),M.jsx(`span`,{className:`seg-label`,children:k(`Visible tokens`,`보이는 token`)}),n2.map((e,t)=>M.jsx(Sy,{label:e.t,checked:i[t],onChange:e=>{let n=i.map((n,r)=>r===t?e:n);n.some(Boolean)&&a(n)}},e.t))]}),note:k(`At least one token stays visible. The query arrow has its own scale: it reaches the circle at length ${r2}. Every key has length 1. The directions are chosen by hand for this example.`,`Token은 적어도 하나는 켜져 있어야 합니다. Query 화살표는 눈금이 따로 있어서 길이 ${r2}에서 원에 닿습니다. Key의 길이는 모두 1입니다. 방향은 이 예시를 위해 직접 정한 것입니다.`),children:[M.jsxs(`svg`,{viewBox:`-20 -5 240 210`,role:`img`,"aria-label":k(`Query and key vectors`,`Query와 key 벡터`),children:[M.jsx(`circle`,{cx:100,cy:100,r:78,className:`guide`}),M.jsx(`line`,{x1:100,y1:100,x2:100+78*i2(e)[0],y2:100-78*i2(e)[1],className:`aim`}),n2.map((e,t)=>i[t]&&M.jsx(t2,{x:i2(e.deg)[0],y:i2(e.deg)[1],color:`var(--s1)`,label:e.t},e.t)),M.jsx(t2,{x:i2(e)[0],y:i2(e)[1],color:`var(--s2)`,label:`query`,r:78*n/r2})]}),M.jsxs(`div`,{children:[M.jsx(`h4`,{children:`Attention weights`}),M.jsx(Ty,{rows:n2.map((e,t)=>({label:`${e.t} (v = ${e.v})`,value:o[t],muted:!i[t]}))}),M.jsx(`div`,{className:`stats`,children:M.jsx($,{label:k(`output: each weight times its value v, added up`,`출력: 각 weight에 자기 value v를 곱해 모두 더한 값`),value:s[0].toFixed(2)})})]})]})}var o2=[1,0,1,2],s2=-1,c2=3,l2={words:[`cat`,`sat`,`mat`],K:[[1,1,1,1],[0,1,2,0],[2,0,0,-1]],V:[[10,0],[0,10],[5,5]]},u2=e=>String(e).replace(`-`,`−`);function d2(){let[e,t]=g.useState(0),[n,r]=g.useState(o2),{words:i,K:a,V:o}=l2,s=e+1,c=i[e],l=a.map(e=>ye(n,e)),u=Math.sqrt(n.length),d=l.map(e=>e/u),f=d.map(Math.exp),p=f.reduce((e,t)=>e+t,0),{weights:m,out:h}=xe(n,a,o),_=(n,r)=>M.jsxs(`tr`,{className:n===e?`sel`:``,onClick:()=>t(n),children:[M.jsx(`th`,{children:M.jsxs(`button`,{type:`button`,"aria-pressed":n===e,children:[n+1,` `,i[n]]})}),r]},n),v=(e,t)=>e.map((e,n)=>M.jsx(`td`,{className:`cell ${t}`,children:u2(e)},t+n)),y=e=>e<0?`(${e})`:e,b=(e,t)=>M.jsx(`button`,{type:`button`,disabled:t>0?n[e]>=c2:n[e]<=s2,onClick:()=>r(n.map((n,r)=>r===e?n+t:n)),"aria-label":t>0?k(`Raise number ${e+1} of q`,`q의 ${e+1}번째 숫자 올리기`):k(`Lower number ${e+1} of q`,`q의 ${e+1}번째 숫자 내리기`),children:t>0?`+`:`−`}),x=a.findIndex(e=>e.every((e,t)=>e===n[t]));return M.jsxs(wy,{title:k(`The equation as a picture`,`그림으로 보는 수식`),controls:M.jsx(xy,{label:k(`Make q the same as the key of`,`q를 이 token의 key와 같게`),value:x,options:i.map((e,t)=>[t,e]),onChange:e=>{r(a[e]),t(e)}}),note:k(`In a real model, q is worked out from the token that is asking. Here you set it by hand, and the keys and values are made up. The numbers are rounded, so the last digit can differ if you add them up yourself.`,`실제 모델에서는 묻는 token에서 q를 계산합니다. 여기서는 직접 정하며, key와 value는 지어낸 값입니다. 반올림한 숫자이므로 직접 더해 보면 마지막 자리가 다를 수 있습니다.`),children:[M.jsxs(`div`,{className:`step`,children:[M.jsxs(`table`,{className:`mx`,children:[M.jsx(`thead`,{children:M.jsxs(`tr`,{children:[M.jsx(`th`,{}),M.jsx(`th`,{colSpan:4,children:k(`change q (1 × 4)`,`q (1 × 4) 바꾸기`)})]})}),M.jsx(`tbody`,{children:M.jsxs(`tr`,{className:`dial`,children:[M.jsx(`th`,{children:`q`}),n.map((e,t)=>M.jsxs(`td`,{children:[b(t,1),M.jsx(`output`,{className:`cell q`,children:u2(e)}),b(t,-1)]},t))]})}),M.jsx(`thead`,{children:M.jsxs(`tr`,{children:[M.jsx(`th`,{}),M.jsx(`th`,{colSpan:4,children:k(`keys K (3 × 4)`,`keys K (3 × 4)`)}),M.jsxs(`th`,{children:[`q · k`,M.jsx(`sub`,{children:`i`})]}),M.jsxs(`th`,{children:[`÷ √4 = s`,M.jsx(`sub`,{children:`i`})]})]})}),M.jsx(`tbody`,{children:a.map((e,t)=>_(t,M.jsxs(M.Fragment,{children:[v(e,`k`),M.jsx(`td`,{children:u2(l[t])}),M.jsx(`td`,{className:`cell`,children:u2(d[t])})]})))})]}),M.jsxs(`div`,{className:`sums`,children:[M.jsx(`h4`,{children:k(`1. Score: how well does the query match this key?`,`1. Score: query가 이 key와 얼마나 잘 맞을까요?`)}),M.jsx(`p`,{children:k(`Multiply each query number by the key number in the same column. Add the results, then divide by √4 = 2.`,`Query의 각 숫자를 같은 열에 있는 key의 숫자와 곱합니다. 결과를 모두 더한 뒤 √4 = 2로 나눕니다.`)}),M.jsx(py,{text:`$$
 \\begin{aligned} s_${s} &= \\frac{${n.map((t,n)=>`${y(t)} {\\cdot} ${y(a[e][n])}`).join(` + `)}}{\\sqrt{4}} \\\\ &= \\frac{${l[e]}}{2} = ${d[e]} \\end{aligned}
 $$`})]})]}),M.jsxs(`div`,{className:`step`,children:[M.jsxs(`table`,{className:`mx`,children:[M.jsx(`thead`,{children:M.jsxs(`tr`,{children:[M.jsx(`th`,{}),M.jsxs(`th`,{children:[`s`,M.jsx(`sub`,{children:`i`})]}),M.jsxs(`th`,{children:[`e`,M.jsx(`sup`,{children:`s`})]}),M.jsxs(`th`,{children:[`weight a`,M.jsx(`sub`,{children:`i`})]})]})}),M.jsxs(`tbody`,{children:[d.map((e,t)=>_(t,M.jsxs(M.Fragment,{children:[M.jsx(`td`,{className:`cell`,children:u2(e)}),M.jsx(`td`,{children:f[t].toFixed(2)}),M.jsxs(`td`,{className:`cell share`,children:[M.jsx(`i`,{style:{width:`${100*m[t]}%`}}),M.jsx(`span`,{children:m[t].toFixed(3)})]})]}))),M.jsxs(`tr`,{className:`total`,children:[M.jsx(`th`,{children:k(`sum`,`합`)}),M.jsx(`td`,{}),M.jsx(`td`,{children:p.toFixed(2)}),M.jsx(`td`,{children:`1.000`})]})]})]}),M.jsxs(`div`,{className:`sums`,children:[M.jsx(`h4`,{children:k(`2. Normalize: what share does this token get?`,`2. 정규화: 이 token의 몫은 얼마일까요?`)}),M.jsx(`p`,{children:k(`e to the power s makes every score positive. Dividing by the sum turns them into shares. “${c}” gets ${(100*m[e]).toFixed(1)}% of the attention.`,`e의 s제곱은 모든 score를 양수로 만듭니다. 합으로 나누면 각자의 몫이 됩니다. “${c}”의 몫은 전체 attention의 ${(100*m[e]).toFixed(1)}%입니다.`)}),M.jsx(py,{text:`$$
 a_${s} = \\frac{e^{${d[e]}}}{e^{${d[0]}} + e^{${d[1]}} + e^{${d[2]}}} = \\frac{${f[e].toFixed(2)}}{${p.toFixed(2)}} = ${m[e].toFixed(3)}
