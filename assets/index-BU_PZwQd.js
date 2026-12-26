@@ -410,9 +410,11 @@ Take $d_k = 1$ to keep the scaling out of the way. Suppose the scores are $s = [
 
 What makes a token *findable* is often different from what is *useful* once found. In "the cat that chased the dogs **was** tired", the verb needs to find its subject (matched through grammatical role), and then receive information such as "singular". Separate projections let the model learn those two things independently.
 
-<details><summary>Work it out: scores [ln 2, ln 2, 0], values [4, 8, 10]. What is the output?</summary>
+<details><summary>Think: you add 100 to every score. What happens to the output?</summary>
 
-Exponentials are $[2, 2, 1]$ with total $5$, so the weights are $[0.4, 0.4, 0.2]$. The output is $0.4 \\cdot 4 + 0.4 \\cdot 8 + 0.2 \\cdot 10 = 1.6 + 3.2 + 2 = 6.8$.
+Nothing at all. Every $e^{s_i}$ becomes $e^{100}$ times larger, and so does the total, so the shares stay the same. Softmax sees only the **differences** between scores.
+
+This has a side effect: attention cannot say "nothing here fits". Even if every key matches badly, the weights add up to 1 and something is read.
 
 </details>
 
@@ -496,15 +498,11 @@ This is a statement about *initialization*. A trained model can still learn very
 
 Dividing scores by a constant $\\tau$ is called **temperature**. Large $\\tau$ flattens the distribution and small $\\tau$ sharpens it. The $\\sqrt{d_k}$ factor is a temperature chosen so that model width does not change the starting sharpness.
 
-<details><summary>Work it out: with unit-variance components and d = 64, what is the standard deviation of the score before and after scaling?</summary>
+<details><summary>Find the bug: someone forgot √d. The small test model with d_k = 4 trains well, but the large one with d_k = 512 does not. Why?</summary>
 
-Before: $\\sqrt{64} = 8$. After dividing by $\\sqrt{64} = 8$: exactly $1$.
+With $d_k = 4$ the scores are only 2 times too large, and softmax copes with that. With $d_k = 512$ they are about 23 times too large. One token gets nearly all the weight from the first step, and almost no gradient comes back.
 
-</details>
-
-<details><summary>Work it out: what are the softmax gradients when the weights are [0.5, 0.5] and when they are [0.99, 0.01]?</summary>
-
-$\\partial a_1 / \\partial s_1 = a_1(1 - a_1)$. That is $0.25$ in the first case and $0.0099$ in the second, about 25 times smaller.
+The code is the same in both models. A small test model can hide this kind of mistake.
 
 </details>
 
@@ -601,9 +599,13 @@ In production code, prefer \`F.scaled_dot_product_attention(q, k, v)\`, where \`
 
 A linear layer mixes with fixed weights: the same matrix for every input. Attention builds its mixing matrix *from the input*. The only learned parameters are the projections, and there are none tied to sequence length. That is why one set of weights can process 10 tokens or 10,000.
 
-<details><summary>Work it out: B = 8, T = 100, d_k = 64. How many numbers are in the score tensor?</summary>
+<details><summary>Think: you make the text twice as long. What grows: the matrix W_Q, the queries or the scores?</summary>
 
-The shape is $(8, 100, 100)$, so $80{,}000$. Note that $d_k$ does not appear: it is summed away by the dot product.
+- $W_Q$ stays the same. Its size depends on $d$ and $d_k$, not on the text. That is why one model can read short and long texts.
+- The queries double: there is one row for each token.
+- The scores become **4 times** as many. Twice as many tokens ask, and each of them compares itself with twice as many.
+
+So it is the scores that make long texts expensive. Much of this course is about ways around that.
 
 </details>
 
@@ -657,9 +659,9 @@ If you multiply the weights by a 0/1 mask *after* softmax, the rows no longer su
 
 One more trap: if **every** entry in a row is masked, softmax computes $0/0$ and returns NaN. This happens in practice when a row belongs to a padding token that may see nothing.
 
-<details><summary>Work it out: how many allowed (query, key) pairs does a causal mask leave for T = 6?</summary>
+<details><summary>Think: short sentences are padded, and attention masks the padding. What else must ignore it?</summary>
 
-Row $t$ allows $t$ entries, so $1 + 2 + \\dots + 6 = \\frac{6 \\cdot 7}{2} = 21$ out of $36$.
+The loss. Otherwise the model is also graded on predicting padding after padding, which is very easy. The average loss then looks better than the model really is, and the more padding a batch has, the better it looks.
 
 </details>
 
@@ -752,9 +754,9 @@ The number of heads does not appear. Splitting into more heads is free in parame
 
 Doubling the context **quadruples** the attention compute. Memory-efficient kernels such as FlashAttention avoid storing the $T \\times T$ matrix, but the compute is still quadratic. Module 4 shows what you must give up to remove that square.
 
-<details><summary>Work it out: d = 512, h = 8. How many parameters, and what is the head size?</summary>
+<details><summary>Choose: d = 512. Someone wants 64 heads and not 8, because more heads cost no extra parameters. What would you lose?</summary>
 
-$4 \\cdot 512^2 = 1{,}048{,}576$ parameters. Each head has $512/8 = 64$ dimensions.
+Each head would have only $512/64 = 8$ numbers to describe what it is looking for. With 8 heads it had 64, so now it can tell fewer things apart. More heads can look at more places at once, but each one asks a cruder question.
 
 </details>
 
@@ -841,9 +843,11 @@ class Block(nn.Module):
 > - \`x = x + self.ffn(self.norm2(x))\`: the same pattern with the FFN, which works on every token by itself.
 > - \`return x\`: the shape is still \`(B, T, d)\`, as at the start. That is why blocks can be stacked.
 
-<details><summary>Work it out: d = 1024, classic FFN with 4x expansion, no biases. Parameters in one block, ignoring norms?</summary>
+<details><summary>Think: you delete one block from the middle of a trained model. Does it still work?</summary>
 
-Attention: $4 \\cdot 1024^2 = 4{,}194{,}304$. FFN: $8 \\cdot 1024^2 = 8{,}388{,}608$. Total: $12d^2 = 12{,}582{,}912$.
+Usually yes, only a little worse. The belt carries $x$ past the gap, so the next block still finds nearly what it expects. A block adds a correction. It does not rebuild everything.
+
+Without the residual connections, the next block would get an input unlike anything it has seen, and the output would be useless.
 
 </details>
 
@@ -949,9 +953,9 @@ If you forget the shift, the model is asked to predict the token it is currently
 
 The final vector for a position goes through one last norm and a linear map to vocabulary size. Softmax makes it a distribution, from which you take the top token or sample. Many models reuse the input embedding matrix for this map (*weight tying*), which saves $|V| \\cdot d$ parameters.
 
-<details><summary>Work it out: a model assigns probabilities 1/2, 1/4 and 1/8 to the three correct next tokens. What is the perplexity?</summary>
+<details><summary>Think: a model reaches perplexity 1 on your test text. Is that good news?</summary>
 
-The mean negative log is $\\frac{\\ln 2 + \\ln 4 + \\ln 8}{3} = \\frac{6 \\ln 2}{3} = 2\\ln 2$. Perplexity is $e^{2 \\ln 2} = 4$.
+No. It would mean that the model gives every correct next token a probability of 1, and no real text is that predictable. Look for a leak: a missing shift, a missing causal mask, or a test text that was part of the training data.
 
 </details>
 
@@ -1009,9 +1013,9 @@ A decoder-only model can imitate the others: put the source in the prompt and co
 
 Encoder–decoder models still make sense when input and output are clearly different things, such as audio in and text out, or when one input is read once and queried many times.
 
-<details><summary>Work it out: source of 30 tokens, target of 12, 8 heads. What is the shape of the cross-attention weights for one example?</summary>
+<details><summary>Find the bug: a translation model writes fluent French that has nothing to do with the English sentence. Where do you look first?</summary>
 
-$(8, 12, 30)$: heads, queries from the decoder, keys from the encoder. Each of the 12 rows sums to 1 over the 30 source tokens.
+At cross-attention. It is the only place where the source enters the decoder. Causal self-attention and the FFN are enough to write good French, but they know nothing about the English sentence. Possible causes are a wrong source mask, or an encoder output that belongs to another example in the batch.
 
 </details>
 
@@ -1209,12 +1213,6 @@ That is about 57 times less. The extra 64 numbers are one small key that carries
 
 The first two can be added to a finished model. The last two are normally fixed before training. They can be combined, because each one works on a different part of the problem.
 
-<details><summary>Work it out: 100 requests share a start of 2,000 tokens, and each adds 50 new tokens. How many prompt tokens are computed with and without prefix caching?</summary>
-
-Without it: $100 \\cdot 2050 = 205{,}000$. With it: $2000 + 100 \\cdot 50 = 7{,}000$, about 29 times fewer.
-
-</details>
-
 <details><summary>Explain it: a chat gets too long, so the app deletes the oldest message from the prompt. What happens to prefix caching?</summary>
 
 Normally a chat suits prefix caching very well, because each message is added at the end and everything before it is a shared start. Deleting the oldest message changes the text near the beginning. Everything after that point has to be computed again. It is cheaper to delete a lot at once, now and then, than a little with every message.
@@ -1279,9 +1277,9 @@ $$
 
 We also want it to need no extra parameters, and to work with ordinary dot-product attention so that existing fast kernels still apply. RoPE delivers all of this with one geometric trick.
 
-<details><summary>Work it out: with no position information and no mask, how does the output for "bites" differ between "dog bites man" and "man bites dog"?</summary>
+<details><summary>Choose: for which data would you want attention without any positions?</summary>
 
-It does not differ. The query from "bites" sees the same set of keys and values, and a weighted sum ignores order. The two outputs are identical.
+For a set, where the order means nothing: points in space, atoms in a molecule, products in a shopping basket. Shuffling the input should not change the answer there, and attention gives you that for free. Position information would only suggest an order that does not exist.
 
 </details>
 
@@ -1351,9 +1349,9 @@ At positions 105 and 107 the score is again $0.5$.
 - **Values are not rotated.** RoPE changes *who attends to whom*, not the content that is passed along.
 - **There is nothing to learn.** The angles are fixed by a formula.
 
-<details><summary>Work it out: q = k = (1, 0), θ = 0.5 rad, positions m = 2 and n = 6. Score?</summary>
+<details><summary>Find the bug: the code rotates the queries but forgets the keys. What does the score depend on now?</summary>
 
-The gap is $4$, so the angle is $4 \\cdot 0.5 = 2$ rad and the score is $\\cos 2 \\approx -0.416$. The tokens have identical content, but at this distance this pair of dimensions *discourages* attention.
+On $m$, the place of the token that asks. The query has turned by $m\\theta$ and nothing turns with it. The same two words at the same distance now get different scores in different parts of the text. Only when both sides turn does the common part cancel, so that just the distance is left.
 
 </details>
 
@@ -1427,9 +1425,9 @@ $$
 
 Pair 0 repeats every 6.28 tokens. With base 10,000 the slowest pairs approach $2\\pi \\cdot 10{,}000 \\approx 62{,}832$ tokens.
 
-<details><summary>Work it out: d = 8, base = 10,000. What are the four θ values?</summary>
+<details><summary>Think: the slow pairs hardly ever repeat. Why not make all pairs slow?</summary>
 
-Exponents are $0, -\\tfrac{1}{4}, -\\tfrac{1}{2}, -\\tfrac{3}{4}$, so $\\theta = 1, 0.1, 0.01, 0.001$.
+Because then neighbours look the same. The slowest pair turns by only about $1/10{,}000$ radian from one token to the next, so gap 0 and gap 1 give almost exactly the same score. The fast pairs tell neighbours apart, and the slow pairs tell distant places apart. You need both, like the second hand and the hour hand.
 
 </details>
 
@@ -1553,9 +1551,9 @@ RoPE solves a problem of *order-blind* attention. A recurrent layer such as Gate
 
 Position encoding decides whether long inputs are *well-formed* for the model. Whether it can *use* them is an empirical question. Look for results on long-context tasks, not only for the maximum length in the config.
 
-<details><summary>Work it out: extend from 8,192 to 32,768 tokens with position interpolation. What happens to pair 0's wavelength?</summary>
+<details><summary>Think: a model trained on 8,192 tokens is stretched to 32,768 with position interpolation. Your users mostly send short texts. Does anything change for them?</summary>
 
-$s = 4$, so every pair turns 4 times more slowly. Pair 0's wavelength grows from $6.28$ to $25.1$ tokens, which is the loss of local precision that the other methods try to avoid.
+Yes. All positions are divided by 4, in short texts as well, so neighbours look more alike than they did in training. Users who never needed the longer window may get worse answers. For this reason, some programs stretch the positions only when a text is longer than the trained length.
 
 </details>
 `,"../content/m4.md":`# Linear attention: the bridge
@@ -1597,9 +1595,9 @@ Yes, and the answer comes in three steps:
 
 Gated DeltaNet is step 2 and step 3 together. This module covers steps 1 and 2.
 
-<details><summary>Work it out: one attention layer has 8 KV heads of size 128. One linear layer stores 16 heads, each a 128 × 128 matrix. Same precision. At what context length are they equal?</summary>
+<details><summary>Think: is there anything that a state of fixed size can never do, however well it is trained?</summary>
 
-Cache: $2 \\cdot 8 \\cdot 128 \\cdot T = 2048\\,T$ values. State: $16 \\cdot 128^2 = 262{,}144$ values. They are equal at $T = 128$ tokens. Beyond that, the linear layer is smaller.
+Repeat every possible text word for word. A state of fixed size has a limited number of bits, but there is no limit to how many long texts exist. So some different texts must end in the same state, and from then on the layer cannot tell them apart. The cache does not have this limit, because it grows with the text. That is what its memory pays for.
 
 </details>
 
@@ -1677,9 +1675,9 @@ out = q @ context
 >
 > This is the plainest version. Every token reads the whole text, also what comes later, and nothing makes the weights add up to 1.
 
-<details><summary>Work it out: T = 10,000 and d = 100. Count multiplications for both bracket orders.</summary>
+<details><summary>Choose: when is moving the brackets a bad idea?</summary>
 
-$(QK^\\top)V$: $2T^2d = 2 \\cdot 10^8 \\cdot 100 = 2 \\cdot 10^{10}$. $Q(K^\\top V)$: $2Td^2 = 2 \\cdot 10^4 \\cdot 10^4 = 2 \\cdot 10^8$. The second is 100 times cheaper, which is $T/d$.
+When the text is short. The usual order builds a $T \\times T$ table, and the other order builds a $d \\times d$ table. With 100 tokens and vectors of 1,000 numbers, the usual table is 100 times smaller. Moving the brackets pays off only when $T$ is much larger than $d$. You also give up softmax for it, so with short texts you lose twice.
 
 </details>
 
@@ -1745,9 +1743,9 @@ Both give the same numbers. A layer with both views trains efficiently on GPUs *
 
 This matrix memory is also known as **fast weights**. The slow weights $W_Q, W_K, W_V$ are learned in training. $S$ is a second set of weights, written during the forward pass and different for each input sequence.
 
-<details><summary>Work it out: k₁ = (1, 0), v₁ = 3; k₂ = (0.6, 0.8), v₂ = 5. After both writes, what does the query q = k₁ return?</summary>
+<details><summary>Think: a text says x = 3 and later x = 7. Would the memory look different if the two came in the other order?</summary>
 
-$3 \\cdot (k_1 \\cdot k_1) + 5 \\cdot (k_2 \\cdot k_1) = 3 \\cdot 1 + 5 \\cdot 0.6 = 6$. The correct answer was 3. The extra 3 is **interference** from the overlapping key.
+No. Adding gives the same table in either order. The memory does not know which value came last, so it cannot tell you the current one. An attention layer with positions can, because it keeps the two entries apart. The next lessons repair this.
 
 </details>
 
@@ -1807,9 +1805,9 @@ There are two different remedies, and it is useful to keep them apart:
 
 A KV cache keeps both writes as separate entries. A query can prefer the more recent one if position information helps, and nothing gets merged. That is what the growing memory pays for.
 
-<details><summary>Work it out: d_k = 64 and 17 random associations. Estimate the noise-to-signal ratio.</summary>
+<details><summary>Think: 97% of single reads are right. How often does a 10-digit number come back without a mistake?</summary>
 
-$\\sqrt{16/64} = 0.5$. The same amount of noise as in the example above, with half as many items, since the capacity is half as large.
+Only about 3 times out of 4: $0.97^{10} \\approx 0.74$, if every digit is one read. This is why a noisy memory can be good at the gist of a text and poor at phone numbers, names and code. The gist survives a few wrong reads, and an exact copy does not.
 
 </details>
 
@@ -1897,15 +1895,9 @@ A scalar gate treats the whole matrix alike. To forget the old value of x, it mu
 
 </details>
 
-<details><summary>Work it out: α = 0.8 at every step. A value of 10 was written 3 steps ago under a key orthogonal to all later ones. What does it read as now?</summary>
+<details><summary>Think: a gate drops to 0 by mistake in the middle of a text. Can a later token repair the damage?</summary>
 
-$10 \\cdot 0.8^3 = 5.12$.
-
-</details>
-
-<details><summary>Work it out: gates α₁…α₄ = 1, 0.5, 1, 0.5. By what factor has the write made at step 1 been scaled after step 4?</summary>
-
-It is scaled by the gates that came *after* it: $0.5 \\cdot 1 \\cdot 0.5 = 0.25$. Its own gate, $\\alpha_1$, scaled only what was already in memory.
+No. Everything written earlier has been multiplied by 0, and no later gate can bring it back. A KV cache still has every entry, so one bad step does no lasting harm there. A gate is therefore a riskier decision than an attention weight: it decides for every token that follows.
 
 </details>
 `,"../content/m5.md":`# Gated DeltaNet
@@ -1974,9 +1966,9 @@ With $\\lVert k_t \\rVert = 1$ this is a clean blend: $(1-\\beta_t)\\,\\text{old
 
 $I - \\beta k k^\\top$ with a unit $k$ leaves every direction orthogonal to $k$ untouched (eigenvalue 1) and shrinks the direction of $k$ by $1 - \\beta$. At $\\beta = 1$ it is a **projection** that deletes exactly one direction out of $d_k$.
 
-<details><summary>Work it out: memory returns 10 for unit key k. You write v = 2 with β = 0.25. What does it return now?</summary>
+<details><summary>Think: when does the delta rule do exactly the same as the additive memory?</summary>
 
-$(1 - 0.25)\\cdot 10 + 0.25 \\cdot 2 = 7.5 + 0.5 = 8$.
+When there is nothing to replace. If a key points in a direction that nothing uses yet, the old value is 0, and with $\\beta_t = 1$ the difference is simply the new value. The two rules differ only when a key comes back or overlaps with an earlier one. In real text that happens all the time: the same name, the same variable, the same topic.
 
 </details>
 
@@ -2055,9 +2047,11 @@ Compare the additive rule $S_t = S_{t-1} + v_t k_t^\\top$. That is a gradient st
 
 Methods that update a memory by gradient steps during the forward pass are often called **test-time training**. DeltaNet is one of the simplest members of that family.
 
-<details><summary>Work it out: S = [2, 0] (one output, two key dimensions), k = (1, 0), v = 5, β = 0.5. Find the new S by the gradient step.</summary>
+<details><summary>Think: the same key keeps coming back with the values 3, 7, 3, 7 and so on. What does the memory answer with β = 1, and what with a very small β?</summary>
 
-Prediction $Sk = 2$, error $2 - 5 = -3$, gradient $-3 \\cdot (1, 0) = (-3, 0)$. New $S = [2, 0] - 0.5\\cdot(-3, 0) = [3.5, 0]$. The prediction moved halfway from 2 to 5.
+With $\\beta = 1$ it always gives the last value. With a very small $\\beta$ it settles near 5, the average. You know this choice from the learning rate: a large step follows the newest example, and a small step averages over many.
+
+Neither is always right. A fact that has changed needs the first, and noisy facts need the second. This is why it helps that the network chooses $\\beta_t$ for every token.
 
 </details>
 
@@ -2122,15 +2116,9 @@ Their needle-in-a-haystack study, with 1.3B-parameter models, shows both halves:
 
 The last number matters as much as the first two. At 8K on the harder task, all three fixed-size memories do poorly.
 
-<details><summary>Work it out: memory returns 8 for unit key k. Now α = 0.5, β = 0.5, and you write v = 4 under k. What does it return?</summary>
+<details><summary>Think: how many tokens would the delta rule alone need to empty a memory with keys of size 128?</summary>
 
-$\\alpha(1-\\beta)\\cdot 8 + \\beta \\cdot 4 = 0.5 \\cdot 0.5 \\cdot 8 + 2 = 4$.
-
-</details>
-
-<details><summary>Work it out: in the same step, what happens to a value of 8 stored under a key orthogonal to k?</summary>
-
-The erase term does not touch it, but the gate does: $0.5 \\cdot 8 = 4$.
+At least 128. One write with $\\beta = 1$ and the value 0 clears one direction, and there are 128 of them. The keys of those tokens would also have to cover all the directions, and ordinary text does not do that on request. The gate needs a single token. This is why the layer has both.
 
 </details>
 
@@ -2200,9 +2188,9 @@ There is no $T$ in the formula. With 32 heads of $128 \\times 128$ at 16 bits, a
 
 In the paper's 1.3B comparison, average accuracy on recall-heavy tasks was 30.6 for Gated DeltaNet, 29.8 for Mamba2 and **37.0 for a transformer**. A fixed-size memory still loses to full attention when the job is exact lookup. Combining Gated DeltaNet with sliding-window attention raised the figure to 39.0. That result motivates the hybrids in module 8.
 
-<details><summary>Work it out: 16 heads, d_v = d_k = 64, 16-bit values. State size of one layer?</summary>
+<details><summary>Find the bug: the short convolution reads two earlier tokens, the current one and the next one. Training goes suspiciously well. Why?</summary>
 
-$16 \\cdot 64 \\cdot 64 = 65{,}536$ values, times 2 bytes = $131{,}072$ bytes = 128 KiB.
+The layer can see the next token, which is exactly what it must predict. This is the same leak as a missing causal mask, only harder to find, because few people look for it in a convolution. During generation the next token does not exist yet, and the quality collapses. The convolution may only read the current token and earlier ones.
 
 </details>
 
@@ -2285,15 +2273,9 @@ S1 = S0 + U.T @ K
 > - \`torch.linalg.solve_triangular\`: finds the $U$ for which $AU = \\text{rhs}$. \`upper=False\` says that $A$ is filled below the diagonal. Row $t$ of $U$ is $u_t$, what token $t$ really writes.
 > - \`S1 = S0 + U.T @ K\`: adds all \`C\` writes at once. The result is the same as with a loop over the tokens.
 
-<details><summary>Work it out: T = 4,096 and C = 64. How many sequential steps, and how large is each triangular system?</summary>
+<details><summary>Choose: what goes wrong with the smallest chunk, C = 1, and what with the largest, C = T?</summary>
 
-$4096/64 = 64$ sequential chunk steps, each with a $64 \\times 64$ system. The naive loop has 4,096 steps.
-
-</details>
-
-<details><summary>Work it out: S₀ = 0, β = 1 for both steps, unit keys with k₁·k₂ = 0.6, v₁ = 10, v₂ = 8. Find u₁ and u₂.</summary>
-
-$u_1 = 10$. Then $u_2 = 8 - 10 \\cdot 0.6 = 2$. Check by reading $k_2$: $10 \\cdot 0.6 + 2 = 8$. Exact, as promised for the last key written.
+With $C = 1$ every token is its own chunk. That is the slow loop again, and the GPU is mostly idle. With $C = T$ there is only one step, but the table $KK^\\top$ is $T \\times T$ again, which is the cost that linear attention was meant to avoid. A size in between keeps the GPU busy while the table stays small.
 
 </details>
 `,"../content/m6.md":`# Looped transformers
@@ -2360,9 +2342,9 @@ class Looped(nn.Module):
 
 The early motivation was compression. The recent one is **reasoning**: give a hard problem more steps of thought without generating more text.
 
-<details><summary>Work it out: prelude 2 layers, core 4 layers, coda 2 layers, 32 loops. What is the effective depth, and how many layers have their own weights?</summary>
+<details><summary>Choose: an app on a phone answers too slowly. Will a looped model with a quarter of the weights, run 4 times, make it faster?</summary>
 
-Effective depth: $2 + 4 \\cdot 32 + 2 = 132$. Layers with weights: $8$. This is Huginn's configuration.
+Do not count on it. It runs the same number of layers, so there is just as much to compute. What gets smaller is the download and the memory for the weights. Looping is a good idea if the model does not fit, but not if it is only slow.
 
 </details>
 
@@ -2424,9 +2406,9 @@ In their 1B-parameter language model, a 12-layer block looped twice scored *high
 
 A sensible reading: facts are stored in parameters, and a looped model has fewer of them. Loops add **steps of processing**, not **storage**.
 
-<details><summary>Work it out: each token knows its 1-step target. How many doubling rounds until every token knows its 32-step target?</summary>
+<details><summary>Think: the chain has 8 hops, but the model stops after 2 doubling loops. What does it answer?</summary>
 
-$1 \\to 2 \\to 4 \\to 8 \\to 16 \\to 32$: five rounds, which is $\\log_2 32$.
+The letter 4 hops away, because the reach goes 1, 2, 4. It is a real letter from the chain and looks like a proper answer. Nothing shows that the work is unfinished. Lesson 5 asks how a model can know when to stop.
 
 </details>
 
@@ -2504,9 +2486,9 @@ A real core is nonlinear, so none of this is *guaranteed* to give a fixed point.
 
 The Universal Transformer adds a step embedding at each iteration. Others use relaxed sharing, with a small per-loop correction such as $W_r = W + B_rA_r$, where the second part is low-rank. Both let iterations specialize, at the price of tying the model to the loop counts it was trained with.
 
-<details><summary>Work it out: g = 0.5, e = 3, h₀ = 0. What is the fixed point, and what is h after 3 loops?</summary>
+<details><summary>Think: a model was trained with 10 loops, and you run 100. What happens if its gain is 0.5, and what if it is 1.1?</summary>
 
-$h^* = 3/(1 - 0.5) = 6$. Loops: $3,\\ 4.5,\\ 5.25$. The remaining error is $0.75 = 6 \\cdot 0.5^3$.
+With 0.5 almost nothing changes. After 10 loops only $0.5^{10} \\approx 0.001$ of the distance is left, so 90 more loops are safe but useless. With 1.1 the distance grows by a factor of $1.1^{100} \\approx 14{,}000$, and the output is destroyed. Check that the state settles before you raise the number of loops.
 
 </details>
 
@@ -2570,9 +2552,9 @@ $$
 
 Autograd does this without extra code. The useful consequence is that these terms can point in different directions. If loop 1 wants a weight to rise and loop 6 wants it to fall, they partly cancel. That tension is the price of sharing.
 
-<details><summary>Work it out: a 4-layer core, 40 loops, gradients through the last 8. What fraction of the core's activation memory is needed compared with full backpropagation?</summary>
+<details><summary>Think: gradients reach only the last 8 of 32 loops. Which kind of mistake can training not see?</summary>
 
-$8/40 = 20\\%$. The number of layers in the core cancels.
+An early loop that throws away something needed at the end. The gradient stops before it gets there, so nothing tells that loop what it did wrong. This is less bad than it sounds. All loops share the same weights, so a bad habit that also shows in the last 8 loops is corrected everywhere.
 
 </details>
 
@@ -2631,9 +2613,9 @@ If you stop only when *every* sequence in the batch is done, as \`.all()\` does 
 
 Both spend more compute on harder problems. Chain of thought writes intermediate steps as text: slow, but readable, and it can store unlimited notes. Loops refine a hidden state: no tokens are produced, but the "notes" have a fixed size and cannot be read by a person. They can be combined.
 
-<details><summary>Work it out: in a batch of four, sequences need 3, 5, 4 and 12 loops. What is the compute if you stop when all are done, against ideal per-sequence stopping?</summary>
+<details><summary>Choose: some sequences in a batch finish early, and their places stay empty. What could a server put there?</summary>
 
-Together: $4 \\cdot 12 = 48$ sequence-loops. Ideal: $3 + 5 + 4 + 12 = 24$. Half of the work is wasted.
+A request that is waiting. The core of a looped model makes this easy, because every loop uses the same weights. One sequence can be in loop 9 while its neighbour is in loop 1, and both go through the same calculation together. In a normal model, layer 9 and layer 1 have different weights, so they could not share a step.
 
 </details>
 `,"../content/m7.md":`# Quantization
@@ -2711,9 +2693,9 @@ Each additional bit halves $s$ (roughly), so it cuts the squared error by about 
 
 A smaller $s$ reduces the first and increases the second. Choosing $s$ means balancing them.
 
-<details><summary>Work it out: symmetric 4-bit, max |x| = 1.4. Quantize x = 0.5.</summary>
+<details><summary>Choose: you have 7 GB for the weights. Do you take a model with 7 billion parameters in 8 bits, or one with 14 billion in 4 bits?</summary>
 
-$s = 1.4/7 = 0.2$. $q = \\operatorname{round}(2.5)$, which is a tie: 3 when rounding half up, 2 when rounding half to even. $\\hat{x} = 0.6$ or $0.4$, and the error is $0.1 = s/2$ either way, the worst case.
+Usually the larger one in 4 bits. Both take 7 GB. The rounding error is much larger in 4 bits, but a network copes better with many small errors than with half the parameters. In a large comparison (Dettmers and Zettlemoyer, 2022), 4 bits was almost always the best use of a fixed amount of memory. The price is speed: the larger model has more to compute for every token.
 
 </details>
 
@@ -2808,9 +2790,9 @@ def dequantize(q, s, z):
 
 Dequantize must convert to float *before* subtracting. In \`uint8\`, $3 - 5$ wraps around to 254.
 
-<details><summary>Work it out: affine 8-bit for the range [−1, 4.1]. Find s and z.</summary>
+<details><summary>Think: real zero is not on the grid, and every 0 comes back as 0.01. Why is that worse than an ordinary rounding error?</summary>
 
-$s = 5.1/255 = 0.02$ and $z = \\operatorname{round}(1/0.02) = 50$. Check: $q = 50$ decodes to exactly 0.
+Ordinary rounding errors go up for some numbers and down for others, so in a long sum they partly cancel. This one always goes the same way. If a layer adds up 1,000 inputs that should all be 0, each with weight 1, the result is wrong by 10. And zeros are common.
 
 </details>
 
@@ -2867,9 +2849,9 @@ Three well-known answers:
 
 Rotations should sound familiar. As in RoPE, an orthogonal matrix $R$ leaves dot products intact, since $(Rx)^\\top(Ry) = x^\\top y$. There it encoded position. Here it hides outliers.
 
-<details><summary>Work it out: rows A = [0.01, −0.02] and B = [1.27, −0.5], symmetric 8-bit, per-tensor. What does A become?</summary>
+<details><summary>Think: smaller groups give a smaller error. Why not give every weight its own scale?</summary>
 
-$s = 1.27/127 = 0.01$, so A becomes $[1, -2]$, which is exact, but uses only 2 of 127 levels. At 4 bits, $s = 1.27/7 \\approx 0.181$ and A becomes $[0, 0]$: the row is erased.
+Then a 4-bit weight with a 16-bit scale costs $4 + 16/1 = 20$ bits, more than the 16 you started with. The scale has become the weight. The saving comes from sharing. The more weights share a scale, the cheaper it gets, but the more of them suffer from one large weight in the group.
 
 </details>
 
@@ -2995,9 +2977,9 @@ A contractive loop keeps the error bounded. If $\\rho \\ge 1$, the bound grows w
 3. Which layers were left in higher precision? Often the embeddings, the output head and the norms.
 4. Was it evaluated on *your* kind of task, at *your* context length? A small change in perplexity can hide a large change on one skill.
 
-<details><summary>Work it out: ε² = 1 and α = 0.8. What is the steady-state error variance?</summary>
+<details><summary>Think: the state is stored on a coarse grid, and each token changes it by less than half a step. What is left after 1,000 tokens?</summary>
 
-$\\frac{1}{1 - 0.64} = 2.78$.
+Nothing. Each time, rounding puts the value back where it was. Together, the 1,000 small changes could have been large, but each one is lost on its own. The layer writes and writes, and the memory does not move. This is one more reason to keep the state in higher precision.
 
 </details>
 `,"../content/m8.md":`# Reading modern architectures
@@ -3045,9 +3027,9 @@ Ask these questions in order:
 
 An MoE layer replaces one FFN with many, and a small router picks a few for each token. **Total** parameters set the memory you need, and **activated** parameters set the compute. "80B-A3B" means 80 billion in total and 3 billion activated. MoE changes the *feature-mixing* half of the block, so it combines freely with any token mixer in this course.
 
-<details><summary>Work it out: hidden_size 4096, 32 heads, 8 KV heads, no head_dim given. What are head_dim and the number of query heads per KV head?</summary>
+<details><summary>Find the mistake: "80B-A3B has only 3 billion active parameters, so in 4 bits it needs 1.5 GB of memory."</summary>
 
-$4096/32 = 128$. $32/8 = 4$ query heads share each KV head.
+The router may pick any expert for the next token, so all 80 billion parameters must be in memory. In 4 bits that is 40 GB. The 3 billion tell you how much is computed for each token. They explain why the model is fast for its size, not how much memory it needs.
 
 </details>
 
@@ -3091,9 +3073,9 @@ An attention layer reads from hidden states that linear layers have already enri
 
 Compute has not become fully linear. The 12 attention layers still read the entire cache for each new token. A hybrid divides the quadratic term by four, but does not remove it.
 
-<details><summary>Work it out: a hybrid has 40 layers, 1 in 5 is attention, 4 KV heads of 128, 16-bit. How many cache bytes per token?</summary>
+<details><summary>Think: the model has 12 attention layers. Why spread them out and not put them all at the end?</summary>
 
-8 attention layers: $2 \\cdot 8 \\cdot 4 \\cdot 128 \\cdot 2 = 16{,}384$ bytes, or 16 KiB per token.
+What attention looks up has to be used by the layers that follow. With all 12 at the end, the first 36 layers would work only with the blurred memory, and an exact name or number would arrive when most of the work is done. Spread out, the model can look something up, work with it and look again. This is an argument, not a measurement: the best layout is found by trying.
 
 </details>
 
@@ -3157,7 +3139,7 @@ You can check the 75% yourself: three out of four layers no longer have a cache.
 3. Can it be trained in parallel, and how?
 4. What was the baseline, and was it equally well tuned and of equal size?
 
-<details><summary>Work it out: set all entries of Diag(α_t) equal to the scalar a. What do you get?</summary>
+<details><summary>Check yourself: set all entries of Diag(α_t) equal to the scalar a. What do you get?</summary>
 
 $\\operatorname{Diag}(\\alpha_t) = aI$, which commutes with everything, so $S_t = a(I - \\beta k k^\\top)S_{t-1} + \\beta k v^\\top$. This is Gated DeltaNet, transposed.
 
@@ -3221,9 +3203,9 @@ They are not equally easy to apply either. The number of attention layers and of
 - **Fails on multi-step problems?** Depth or steps: chain of thought, or looping.
 - **Forgets exact details?** Look at recall: more attention layers, or retrieval.
 
-<details><summary>Work it out: a cache is 32 GiB. You use a 1-in-4 hybrid and go from 16-bit to 8-bit. What is the new size, ignoring the linear state?</summary>
+<details><summary>Choose: a model runs out of memory after 20,000 tokens. Someone suggests quantizing the weights. Does that solve it?</summary>
 
-$32 / 4 / 2 = 4$ GiB.
+It only moves the problem. Smaller weights free a fixed amount of memory once, so the crash comes later, but the cache still grows with every token. If your texts have a known maximum length, that may be enough. If not, work on what grows: a quantized cache, or a model with fewer KV heads or fewer attention layers.
 
 </details>
 
@@ -3393,9 +3375,11 @@ scaling을 신경 쓰지 않도록 $d_k = 1$로 둡니다. score가 $s = [\\ln 3
 
 token을 *찾을 수 있게* 하는 특징은 찾은 뒤에 *쓸모 있는* 정보와 다른 경우가 많습니다. "the cat that chased the dogs **was** tired"에서 동사는 먼저 문법적 역할을 단서로 주어를 찾고, 그다음 "단수"와 같은 정보를 받아야 합니다. projection이 분리되어 있으면 모델이 이 두 가지를 독립적으로 배울 수 있습니다.
 
-<details><summary>풀어 보기: score가 [ln 2, ln 2, 0]이고 value가 [4, 8, 10]일 때 출력은 얼마입니까?</summary>
+<details><summary>생각해 보기: 모든 score에 100을 더합니다. 출력은 어떻게 될까요?</summary>
 
-지수값은 $[2, 2, 1]$이고 합은 $5$이므로 weight는 $[0.4, 0.4, 0.2]$입니다. 출력은 $0.4 \\cdot 4 + 0.4 \\cdot 8 + 0.2 \\cdot 10 = 1.6 + 3.2 + 2 = 6.8$입니다.
+전혀 변하지 않습니다. 모든 $e^{s_i}$가 $e^{100}$배로 커지고 합계도 똑같이 커지므로 비율은 그대로입니다. Softmax는 score들의 **차이**만 봅니다.
+
+여기에는 부작용이 있습니다. Attention은 "맞는 것이 없다"고 말할 수 없습니다. 모든 key가 잘 맞지 않아도 weight의 합은 1이므로 무언가는 읽게 됩니다.
 
 </details>
 
@@ -3479,15 +3463,11 @@ weight 하나가 거의 1이고 나머지가 거의 0이면 이 값들은 모두
 
 score를 상수 $\\tau$로 나누는 것을 **temperature**라고 합니다. $\\tau$가 크면 분포가 평평해지고, $\\tau$가 작으면 뾰족해집니다. $\\sqrt{d_k}$는 모델 width가 달라져도 처음의 뾰족한 정도가 바뀌지 않도록 고른 temperature입니다.
 
-<details><summary>풀어 보기: 성분의 variance가 1이고 d = 64일 때, scaling 전과 후의 score의 standard deviation은 얼마입니까?</summary>
+<details><summary>버그 찾기: 누군가 √d를 빠뜨렸습니다. d_k = 4인 작은 시험 모델은 잘 학습되는데, d_k = 512인 큰 모델은 그렇지 않습니다. 왜일까요?</summary>
 
-scaling 전에는 $\\sqrt{64} = 8$입니다. $\\sqrt{64} = 8$로 나눈 뒤에는 정확히 $1$입니다.
+$d_k = 4$에서는 score가 2배 커질 뿐이라 softmax가 견딥니다. $d_k = 512$에서는 약 23배 커집니다. 첫 step부터 token 하나가 weight를 거의 모두 가져가고, gradient는 거의 돌아오지 않습니다.
 
-</details>
-
-<details><summary>풀어 보기: weight가 [0.5, 0.5]일 때와 [0.99, 0.01]일 때 softmax의 gradient는 각각 얼마입니까?</summary>
-
-$\\partial a_1 / \\partial s_1 = a_1(1 - a_1)$입니다. 첫 번째 경우에는 $0.25$, 두 번째 경우에는 $0.0099$로 약 25배 작은 값입니다.
+두 모델의 코드는 똑같습니다. 작은 시험 모델은 이런 실수를 숨길 수 있습니다.
 
 </details>
 
@@ -3584,9 +3564,13 @@ def self_attention(x):
 
 linear layer는 고정된 weight로 섞습니다. 어떤 입력에도 같은 행렬을 씁니다. attention은 섞는 행렬을 *입력에서* 만들어 냅니다. 학습되는 parameter는 projection뿐이고, sequence 길이에 묶인 parameter는 없습니다. 그래서 같은 weight로 token 10개도, 10,000개도 처리할 수 있습니다.
 
-<details><summary>풀어 보기: B = 8, T = 100, d_k = 64입니다. score tensor에는 숫자가 몇 개 있습니까?</summary>
+<details><summary>생각해 보기: 글을 두 배로 늘립니다. 행렬 W_Q, query, score 가운데 무엇이 커질까요?</summary>
 
-shape가 $(8, 100, 100)$이므로 $80{,}000$개입니다. $d_k$가 나타나지 않는다는 점에 주목하세요. dot product에서 합쳐져 사라집니다.
+- $W_Q$는 그대로입니다. 크기가 글이 아니라 $d$와 $d_k$로 정해지기 때문입니다. 그래서 한 모델이 짧은 글도 긴 글도 읽을 수 있습니다.
+- Query는 두 배가 됩니다. token마다 한 행씩 있기 때문입니다.
+- Score는 **4배**가 됩니다. 묻는 token이 두 배이고, 각 token이 비교하는 상대도 두 배이기 때문입니다.
+
+그러니까 긴 글을 비싸게 만드는 것은 score입니다. 이 코스의 많은 부분은 이 비용을 피하는 방법을 다룹니다.
 
 </details>
 
@@ -3640,9 +3624,9 @@ softmax *뒤에* weight에 0/1 mask를 곱하면 행의 합이 더 이상 1이 �
 
 함정이 하나 더 있습니다. 한 행의 **모든** 항목이 가려지면 softmax는 $0/0$을 계산하고 NaN을 돌려줍니다. 실제로는 아무것도 볼 수 없는 padding token의 행에서 이런 일이 생깁니다.
 
-<details><summary>풀어 보기: T = 6일 때 causal mask가 허용하는 (query, key) 쌍은 몇 개입니까?</summary>
+<details><summary>생각해 보기: 짧은 문장에는 padding을 채우고, attention은 padding을 mask합니다. 또 어디에서 padding을 무시해야 할까요?</summary>
 
-행 $t$는 $t$개를 허용하므로, 전체 $36$개 중 $1 + 2 + \\dots + 6 = \\frac{6 \\cdot 7}{2} = 21$개입니다.
+Loss입니다. 그러지 않으면 padding 다음의 padding을 맞히는 것도 점수에 들어가는데, 이것은 아주 쉽습니다. 그러면 평균 loss가 모델의 실제 실력보다 좋아 보이고, batch에 padding이 많을수록 더 좋아 보입니다.
 
 </details>
 
@@ -3735,9 +3719,9 @@ head 수는 식에 나타나지 않습니다. head 수를 늘려도 parameter는
 
 context를 두 배로 늘리면 attention 계산량은 **네 배**가 됩니다. FlashAttention처럼 메모리를 아끼는 kernel은 $T \\times T$ 행렬을 저장하지 않지만, 계산량은 여전히 길이의 제곱에 비례합니다. 이 제곱을 없애려면 무엇을 포기해야 하는지는 module 4에서 다룹니다.
 
-<details><summary>풀어 보기: d = 512, h = 8입니다. parameter는 몇 개이고 head의 크기는 얼마입니까?</summary>
+<details><summary>골라 보기: d = 512입니다. head가 많아도 parameter는 늘지 않으니 8개 대신 64개를 쓰자고 합니다. 무엇을 잃게 될까요?</summary>
 
-parameter는 $4 \\cdot 512^2 = 1{,}048{,}576$개입니다. 각 head는 $512/8 = 64$ dimension입니다.
+head마다 찾는 것을 나타낼 숫자가 $512/64 = 8$개뿐입니다. head가 8개일 때는 64개였으므로, 이제 구별할 수 있는 것이 줄어듭니다. head가 많으면 한 번에 더 많은 곳을 볼 수 있지만, 각 head의 질문은 더 거칠어집니다.
 
 </details>
 
@@ -3824,9 +3808,11 @@ class Block(nn.Module):
 > - \`x = x + self.ffn(self.norm2(x))\`: 같은 방식이며, 이번에는 token마다 따로 계산하는 FFN입니다.
 > - \`return x\`: shape는 처음과 똑같이 \`(B, T, d)\`입니다. 그래서 block을 여러 개 쌓을 수 있습니다.
 
-<details><summary>풀어 보기: d = 1024이고, 4x로 확장하는 고전적인 FFN을 쓰며, bias가 없습니다. norm을 제외하면 block 하나의 parameter는 몇 개입니까?</summary>
+<details><summary>생각해 보기: 학습이 끝난 모델의 가운데에서 block 하나를 지웁니다. 모델은 여전히 작동할까요?</summary>
 
-attention은 $4 \\cdot 1024^2 = 4{,}194{,}304$개입니다. FFN은 $8 \\cdot 1024^2 = 8{,}388{,}608$개입니다. 합계는 $12d^2 = 12{,}582{,}912$개입니다.
+대개는 작동하며, 조금 나빠질 뿐입니다. 벨트가 $x$를 빈자리 너머로 실어 나르므로, 다음 block은 예상한 것과 거의 같은 입력을 받습니다. Block은 고칠 내용을 더할 뿐이고, 모든 것을 새로 만들지는 않습니다.
+
+Residual connection이 없다면 다음 block은 한 번도 본 적 없는 입력을 받고, 출력은 쓸모없어집니다.
 
 </details>
 
@@ -3932,9 +3918,9 @@ shift를 잊으면 모델은 지금 보고 있는 바로 그 token을 예측하�
 
 한 position의 최종 벡터는 마지막 norm을 거친 다음, vocabulary 크기로 보내는 linear map을 통과합니다. softmax가 이것을 분포로 만들고, 여기에서 가장 확률이 높은 token을 고르거나 sampling합니다. 많은 모델은 이 map에 입력 embedding 행렬을 재사용하여(*weight tying*) parameter $|V| \\cdot d$개를 아낍니다.
 
-<details><summary>풀어 보기: 모델이 세 개의 올바른 다음 token에 확률 1/2, 1/4, 1/8을 주었습니다. perplexity는 얼마입니까?</summary>
+<details><summary>생각해 보기: 어떤 모델이 시험용 글에서 perplexity 1을 얻었습니다. 좋은 소식일까요?</summary>
 
-음의 로그 확률의 평균은 $\\frac{\\ln 2 + \\ln 4 + \\ln 8}{3} = \\frac{6 \\ln 2}{3} = 2\\ln 2$입니다. perplexity는 $e^{2 \\ln 2} = 4$입니다.
+아닙니다. 올바른 다음 token에 매번 확률 1을 주었다는 뜻인데, 실제 글은 그렇게까지 예측할 수 없습니다. 답이 새는 곳을 찾으세요. Shift가 빠졌거나, causal mask가 빠졌거나, 시험용 글이 training data에 들어 있었을 수 있습니다.
 
 </details>
 
@@ -3992,9 +3978,9 @@ decoder-only 모델은 다른 계열을 흉내 낼 수 있습니다. source를 p
 
 encoder–decoder 모델이 여전히 적합한 경우도 있습니다. 음성을 넣고 텍스트를 얻는 것처럼 입력과 출력이 분명히 다른 종류일 때, 또는 입력을 한 번 읽고 여러 번 query할 때입니다.
 
-<details><summary>풀어 보기: source는 token 30개, target은 12개, head는 8개입니다. 예제 하나의 cross-attention weight의 shape는 무엇입니까?</summary>
+<details><summary>버그 찾기: 번역 모델이 유창한 프랑스어를 쓰는데, 영어 문장과는 아무 관계가 없습니다. 어디를 먼저 보겠습니까?</summary>
 
-$(8, 12, 30)$입니다. 차례로 head, decoder에서 온 query, encoder에서 온 key입니다. 12개의 행은 각각 source token 30개에 걸친 합이 1입니다.
+Cross-attention입니다. Source가 decoder로 들어오는 유일한 곳이기 때문입니다. Causal self-attention과 FFN만으로도 좋은 프랑스어를 쓸 수 있지만, 이들은 영어 문장을 전혀 모릅니다. Source mask가 잘못되었거나, encoder 출력이 batch 안의 다른 예제 것일 수 있습니다.
 
 </details>
 
@@ -4192,12 +4178,6 @@ DeepSeek-V2에는 크기가 128인 head가 128개 있고 $d_c = 512$를 씁니�
 
 앞의 두 가지는 완성된 모델에 추가할 수 있습니다. 뒤의 두 가지는 보통 training 전에 정해집니다. 저마다 문제의 다른 부분을 다루므로 함께 쓸 수 있습니다.
 
-<details><summary>풀어 보기: 요청 100개가 2,000 tokens의 같은 시작 부분을 공유하고, 각각 새 token 50개를 덧붙입니다. prefix caching을 쓸 때와 안 쓸 때 계산하는 prompt token은 몇 개입니까?</summary>
-
-안 쓰면 $100 \\cdot 2050 = 205{,}000$입니다. 쓰면 $2000 + 100 \\cdot 50 = 7{,}000$이므로 약 29분의 1입니다.
-
-</details>
-
 <details><summary>설명해 보기: 채팅이 너무 길어져서 앱이 prompt에서 가장 오래된 메시지를 지웁니다. prefix caching은 어떻게 됩니까?</summary>
 
 원래 채팅은 prefix caching과 아주 잘 맞습니다. 메시지가 언제나 끝에 붙으므로 그 앞은 모두 같은 시작 부분이기 때문입니다. 가장 오래된 메시지를 지우면 글의 앞부분이 바뀝니다. 그 지점 뒤는 모두 다시 계산해야 합니다. 메시지마다 조금씩 지우는 것보다 가끔 한꺼번에 많이 지우는 편이 비용이 적게 듭니다.
@@ -4262,9 +4242,9 @@ $$
 
 또한 추가 parameter가 필요 없고, 기존의 빠른 kernel을 그대로 쓸 수 있도록 일반적인 dot-product attention과 함께 동작하면 좋겠습니다. RoPE는 기하학적인 아이디어 하나로 이 모두를 해결합니다.
 
-<details><summary>풀어 보기: position 정보도 mask도 없을 때, "bites"의 출력은 "dog bites man"과 "man bites dog"에서 어떻게 다를까요?</summary>
+<details><summary>골라 보기: 어떤 데이터라면 position 정보가 없는 attention을 쓰고 싶을까요?</summary>
 
-다르지 않습니다. "bites"의 query가 보는 key와 value의 집합이 같고, 가중합은 순서와 무관합니다. 두 출력은 완전히 같습니다.
+순서에 의미가 없는 집합입니다. 공간의 점, 분자의 원자, 장바구니의 상품 같은 것입니다. 이런 데이터에서는 입력을 섞어도 답이 바뀌지 않아야 하는데, attention은 이 성질을 공짜로 줍니다. Position 정보를 넣으면 있지도 않은 순서를 알려 주는 셈입니다.
 
 </details>
 
@@ -4334,9 +4314,9 @@ Position 105와 107에서도 score는 똑같이 $0.5$입니다.
 - **Value는 회전하지 않습니다.** RoPE가 바꾸는 것은 *누가 누구에게 attend하는가*이며, 전달되는 내용은 바꾸지 않습니다.
 - **학습할 것이 없습니다.** 각도는 공식으로 정해져 있습니다.
 
-<details><summary>풀어 보기: q = k = (1, 0), θ = 0.5 rad, position은 m = 2, n = 6입니다. Score는 얼마일까요?</summary>
+<details><summary>버그 찾기: 코드가 query는 회전시키고 key는 잊었습니다. 이제 score는 무엇에 따라 달라질까요?</summary>
 
-간격이 $4$이므로 각도는 $4 \\cdot 0.5 = 2$ rad이고 score는 $\\cos 2 \\approx -0.416$입니다. 두 token의 내용은 완전히 같지만, 이 거리에서 이 dimension 쌍은 attention을 *억제*합니다.
+$m$, 곧 묻는 token의 위치입니다. Query는 $m\\theta$만큼 돌았는데 함께 도는 것이 없습니다. 그래서 같은 두 단어가 같은 거리에 있어도 글의 어느 부분에 있는지에 따라 score가 달라집니다. 양쪽이 모두 돌아야 공통된 부분이 사라지고 거리만 남습니다.
 
 </details>
 
@@ -4410,9 +4390,9 @@ $$
 
 쌍 0은 6.28 tokens마다 반복됩니다. Base가 10,000이면 가장 느린 쌍들의 wavelength는 $2\\pi \\cdot 10{,}000 \\approx 62{,}832$ tokens에 가까워집니다.
 
-<details><summary>풀어 보기: d = 8, base = 10,000입니다. 네 개의 θ 값은 얼마일까요?</summary>
+<details><summary>생각해 보기: 느린 쌍은 거의 반복되지 않습니다. 그렇다면 왜 모든 쌍을 느리게 만들지 않을까요?</summary>
 
-지수가 $0, -\\tfrac{1}{4}, -\\tfrac{1}{2}, -\\tfrac{3}{4}$이므로 $\\theta = 1, 0.1, 0.01, 0.001$입니다.
+그러면 이웃한 token이 똑같아 보이기 때문입니다. 가장 느린 쌍은 다음 token까지 약 $1/10{,}000$ radian만 돌아서, gap 0과 gap 1의 score가 거의 같습니다. 빠른 쌍은 이웃을 구별하고, 느린 쌍은 먼 곳을 구별합니다. 초침과 시침처럼 둘 다 필요합니다.
 
 </details>
 
@@ -4536,9 +4516,9 @@ RoPE는 *순서를 모르는* attention의 문제를 해결합니다. Gated Delt
 
 Position encoding은 긴 입력이 모델에게 *형식상 올바른지*를 결정합니다. 모델이 그 입력을 실제로 *활용*할 수 있는지는 실험으로 확인할 문제입니다. Config에 적힌 최대 길이만 보지 말고 long-context 과제의 결과를 찾아보세요.
 
-<details><summary>풀어 보기: position interpolation으로 8,192 tokens에서 32,768 tokens로 늘립니다. 쌍 0의 wavelength는 어떻게 될까요?</summary>
+<details><summary>생각해 보기: 8,192 tokens로 학습한 모델을 position interpolation으로 32,768까지 늘렸습니다. 사용자는 대부분 짧은 글을 보냅니다. 그들에게도 달라지는 것이 있을까요?</summary>
 
-$s = 4$이므로 모든 쌍이 4배 느리게 돕니다. 쌍 0의 wavelength는 $6.28$ tokens에서 $25.1$ tokens로 늘어납니다. 다른 방법들이 피하려는 것이 바로 이 가까운 거리의 정밀도 손실입니다.
+있습니다. 짧은 글에서도 모든 position을 4로 나누므로, 이웃한 token이 학습할 때보다 더 비슷해 보입니다. 긴 window가 필요 없던 사용자가 더 나쁜 답을 받을 수 있습니다. 그래서 어떤 프로그램은 글이 학습 길이보다 길 때만 position을 조정합니다.
 
 </details>
 `,"../content/ko/m4.md":`# Linear attention: 두 세계를 잇는 다리
@@ -4580,9 +4560,9 @@ Recurrent network는 성격이 정반대입니다. **크기가 고정된** state
 
 Gated DeltaNet은 2단계와 3단계를 합친 것입니다. 이 module에서는 1단계와 2단계를 다룹니다.
 
-<details><summary>풀어 보기: attention layer 하나에 크기 128인 KV head가 8개 있습니다. Linear layer 하나는 head 16개를 저장하며, 각각 128 × 128 행렬입니다. 정밀도는 같습니다. Context 길이가 얼마일 때 둘의 크기가 같을까요?</summary>
+<details><summary>생각해 보기: 크기가 고정된 state가 아무리 잘 학습해도 절대 할 수 없는 일이 있을까요?</summary>
 
-Cache는 값 $2 \\cdot 8 \\cdot 128 \\cdot T = 2048\\,T$개, state는 값 $16 \\cdot 128^2 = 262{,}144$개입니다. 둘은 $T = 128$ tokens에서 같아집니다. 그보다 길어지면 linear layer가 더 작습니다.
+어떤 글이든 그대로 되풀이하는 일입니다. 크기가 고정된 state의 bit 수는 한정되어 있지만, 긴 글의 수에는 한계가 없습니다. 그래서 서로 다른 글 가운데 일부는 같은 state로 끝나고, 그때부터 layer는 그 글들을 구별할 수 없습니다. Cache는 글과 함께 커지므로 이런 한계가 없습니다. Cache가 memory를 쓰는 대가로 얻는 것이 바로 이것입니다.
 
 </details>
 
@@ -4660,9 +4640,9 @@ out = q @ context
 >
 > 가장 단순한 형태입니다. 모든 token이 뒤에 오는 내용까지 글 전체를 읽고, weight의 합을 1로 맞추는 장치도 없습니다.
 
-<details><summary>풀어 보기: T = 10,000이고 d = 100입니다. 두 가지 괄호 순서의 곱셈 횟수를 세어 보세요.</summary>
+<details><summary>골라 보기: 괄호를 옮기는 것이 오히려 손해인 때는 언제일까요?</summary>
 
-$(QK^\\top)V$: $2T^2d = 2 \\cdot 10^8 \\cdot 100 = 2 \\cdot 10^{10}$. $Q(K^\\top V)$: $2Td^2 = 2 \\cdot 10^4 \\cdot 10^4 = 2 \\cdot 10^8$. 두 번째 순서의 비용이 100배 적고, 이 비율은 $T/d$입니다.
+글이 짧을 때입니다. 보통 순서는 $T \\times T$ 표를 만들고, 다른 순서는 $d \\times d$ 표를 만듭니다. Token이 100개이고 벡터의 숫자가 1,000개라면, 보통 순서의 표가 100배 작습니다. 괄호를 옮기는 것은 $T$가 $d$보다 훨씬 클 때만 이득입니다. 게다가 softmax까지 포기해야 하므로, 짧은 글에서는 두 번 손해를 봅니다.
 
 </details>
 
@@ -4728,9 +4708,9 @@ $$
 
 이 행렬 memory는 **fast weights**라고도 합니다. 느린 weights인 $W_Q, W_K, W_V$는 training에서 학습됩니다. $S$는 또 하나의 weights로, forward pass 중에 기록되며 입력 sequence마다 다릅니다.
 
-<details><summary>풀어 보기: k₁ = (1, 0), v₁ = 3이고 k₂ = (0.6, 0.8), v₂ = 5입니다. 둘 다 쓴 뒤에 query q = k₁은 무엇을 돌려줄까요?</summary>
+<details><summary>생각해 보기: 글에 x = 3이 나오고 나중에 x = 7이 나옵니다. 순서가 반대였다면 memory가 달라졌을까요?</summary>
 
-$3 \\cdot (k_1 \\cdot k_1) + 5 \\cdot (k_2 \\cdot k_1) = 3 \\cdot 1 + 5 \\cdot 0.6 = 6$입니다. 올바른 답은 3이었습니다. 남는 3은 겹치는 key 때문에 생긴 **interference**입니다.
+아닙니다. 어떤 순서로 더해도 같은 표가 됩니다. Memory는 어느 value가 나중에 왔는지 모르므로, 현재 값을 알려 줄 수 없습니다. Position을 아는 attention layer는 두 항목을 따로 보관하므로 알려 줄 수 있습니다. 다음 lesson들에서 이 문제를 고칩니다.
 
 </details>
 
@@ -4790,9 +4770,9 @@ $d = 128$이고 $n = 33$이면 $\\sqrt{32/128} = 0.5$입니다. Memory는 어떤
 
 KV cache는 두 write를 별개의 항목으로 보관합니다. Position 정보가 도움이 되면 query는 더 최근 항목을 선호할 수 있고, 아무것도 합쳐지지 않습니다. 계속 커지는 메모리를 쓰는 대가로 얻는 것이 이것입니다.
 
-<details><summary>풀어 보기: d_k = 64이고 random association이 17개 있습니다. Noise-to-signal 비율을 추정해 보세요.</summary>
+<details><summary>생각해 보기: 한 번 읽을 때 97%가 맞습니다. 10자리 숫자가 하나도 틀리지 않고 돌아오는 경우는 얼마나 될까요?</summary>
 
-$\\sqrt{16/64} = 0.5$입니다. 위의 예와 noise의 양은 같지만 항목 수는 절반 정도입니다. 용량이 절반이기 때문입니다.
+4번 중 3번 정도뿐입니다. 숫자 하나를 한 번씩 읽는다면 $0.97^{10} \\approx 0.74$입니다. 그래서 noise가 있는 memory는 글의 요지는 잘 기억해도 전화번호, 이름, 코드에는 약합니다. 요지는 몇 번 잘못 읽어도 남지만, 정확한 복사는 그렇지 않습니다.
 
 </details>
 
@@ -4880,15 +4860,9 @@ Scalar gate는 행렬 전체를 똑같이 다룹니다. x의 예전 value를 잊
 
 </details>
 
-<details><summary>풀어 보기: 모든 step에서 α = 0.8입니다. 3 steps 전에 value 10을 썼고, 그 key는 이후의 모든 key와 orthogonal합니다. 지금 읽으면 얼마일까요?</summary>
+<details><summary>생각해 보기: 글 중간에서 gate가 실수로 0이 되었습니다. 나중의 token이 이 손상을 고칠 수 있을까요?</summary>
 
-$10 \\cdot 0.8^3 = 5.12$입니다.
-
-</details>
-
-<details><summary>풀어 보기: gate α₁…α₄ = 1, 0.5, 1, 0.5입니다. Step 1에서 쓴 내용은 step 4가 끝났을 때 몇 배로 scale되어 있을까요?</summary>
-
-쓴 *뒤*에 나온 gate들이 곱해지므로 $0.5 \\cdot 1 \\cdot 0.5 = 0.25$배입니다. 같은 step의 gate인 $\\alpha_1$은 그때 이미 memory에 있던 내용에만 곱해졌습니다.
+없습니다. 그 전에 쓴 모든 내용에 0이 곱해졌고, 나중의 어떤 gate도 되돌릴 수 없습니다. KV cache에는 모든 항목이 남아 있으므로, 한 번 잘못해도 손상이 계속되지 않습니다. 그래서 gate는 attention weight보다 위험한 결정입니다. 뒤에 오는 모든 token에 영향을 주기 때문입니다.
 
 </details>
 `,"../content/ko/m5.md":`# Gated DeltaNet
@@ -4957,9 +4931,9 @@ $\\lVert k_t \\rVert = 1$이면 깔끔한 혼합인 $(1-\\beta_t)\\,\\text{old} 
 
 단위 길이 $k$에 대해 $I - \\beta k k^\\top$는 $k$와 orthogonal한 모든 방향을 그대로 두고(eigenvalue 1), $k$ 방향은 $1 - \\beta$배로 줄입니다. $\\beta = 1$이면 $d_k$개의 방향 중 정확히 하나를 지우는 **projection**입니다.
 
-<details><summary>풀어 보기: 단위 길이 key k에 대해 memory가 10을 돌려줍니다. β = 0.25로 v = 2를 씁니다. 이제 memory는 무엇을 돌려줄까요?</summary>
+<details><summary>생각해 보기: delta rule이 더하기만 하는 memory와 정확히 똑같이 작동하는 때는 언제일까요?</summary>
 
-$(1 - 0.25)\\cdot 10 + 0.25 \\cdot 2 = 7.5 + 0.5 = 8$입니다.
+바꿀 것이 없을 때입니다. 아직 아무것도 쓰지 않은 방향의 key라면 예전 value는 0이고, $\\beta_t = 1$이면 차이는 곧 새 value입니다. 두 규칙은 key가 다시 나오거나 이전 key와 겹칠 때만 달라집니다. 실제 글에서는 늘 있는 일입니다. 같은 이름, 같은 변수, 같은 주제가 계속 다시 나옵니다.
 
 </details>
 
@@ -5038,9 +5012,11 @@ $$
 
 Forward pass 중에 gradient step으로 memory를 갱신하는 방법들을 흔히 **test-time training**이라고 부릅니다. DeltaNet은 이 계열에서 가장 단순한 방법 중 하나입니다.
 
-<details><summary>풀어 보기: S = [2, 0](출력 1개, key dimension 2개), k = (1, 0), v = 5, β = 0.5입니다. Gradient step으로 새 S를 구하세요.</summary>
+<details><summary>생각해 보기: 같은 key가 3, 7, 3, 7처럼 번갈아 바뀌는 value와 함께 계속 나옵니다. β = 1이면 memory가 무엇을 답하고, β가 아주 작으면 무엇을 답할까요?</summary>
 
-예측은 $Sk = 2$, 오차는 $2 - 5 = -3$, gradient는 $-3 \\cdot (1, 0) = (-3, 0)$입니다. 새 state는 $S = [2, 0] - 0.5\\cdot(-3, 0) = [3.5, 0]$입니다. 예측이 2에서 5까지의 거리 중 절반만큼 움직였습니다.
+$\\beta = 1$이면 항상 마지막 value를 답합니다. $\\beta$가 아주 작으면 평균인 5 근처에 머무릅니다. Learning rate를 고를 때와 같은 선택입니다. 큰 step은 가장 새로운 예제를 따르고, 작은 step은 여러 예제를 평균합니다.
+
+언제나 옳은 쪽은 없습니다. 바뀐 사실에는 앞의 것이 필요하고, noise가 섞인 사실에는 뒤의 것이 필요합니다. 그래서 네트워크가 token마다 $\\beta_t$를 고르는 것이 도움이 됩니다.
 
 </details>
 
@@ -5105,15 +5081,9 @@ Yang, Kautz, Hatamizadeh는 역할 분담을 한 문장으로 요약합니다. "
 
 마지막 숫자도 앞의 두 결과만큼 중요합니다. 더 어려운 과제의 8K에서는 고정 크기 memory 세 가지가 모두 저조합니다.
 
-<details><summary>풀어 보기: 단위 길이 key k에 대해 memory가 8을 돌려줍니다. 이제 α = 0.5, β = 0.5로 k에 v = 4를 씁니다. 무엇을 돌려줄까요?</summary>
+<details><summary>생각해 보기: 크기 128인 key를 쓰는 memory를 delta rule만으로 비우려면 token이 몇 개 필요할까요?</summary>
 
-$\\alpha(1-\\beta)\\cdot 8 + \\beta \\cdot 4 = 0.5 \\cdot 0.5 \\cdot 8 + 2 = 4$입니다.
-
-</details>
-
-<details><summary>풀어 보기: 같은 단계에서, k와 orthogonal한 key로 저장된 value 8은 어떻게 될까요?</summary>
-
-Erase 항은 이 value를 건드리지 않지만 gate는 건드립니다. 결과는 $0.5 \\cdot 8 = 4$입니다.
+적어도 128개입니다. $\\beta = 1$로 value 0을 한 번 쓰면 방향 하나가 지워지는데, 방향이 128개 있습니다. 게다가 그 token들의 key가 모든 방향을 덮어야 하는데, 보통 글이 필요할 때 그렇게 해 주지는 않습니다. Gate는 token 하나면 됩니다. 그래서 이 layer에는 둘 다 있습니다.
 
 </details>
 
@@ -5183,9 +5153,9 @@ $$
 
 논문의 1.3B 비교에서 recall이 많이 필요한 과제의 평균 정확도는 Gated DeltaNet이 30.6, Mamba2가 29.8, **transformer가 37.0**이었습니다. 정확한 조회가 필요한 일에서는 고정 크기 memory가 여전히 full attention에 뒤집니다. Gated DeltaNet을 sliding-window attention과 결합하면 이 수치가 39.0으로 올라갔습니다. 이 결과가 module 8에서 다룰 hybrid의 동기입니다.
 
-<details><summary>풀어 보기: head 16개, d_v = d_k = 64, value당 16 bits입니다. Layer 하나의 state 크기는 얼마일까요?</summary>
+<details><summary>버그 찾기: short convolution이 이전 token 두 개, 현재 token, 다음 token을 읽습니다. Training이 수상할 만큼 잘됩니다. 왜일까요?</summary>
 
-Value $16 \\cdot 64 \\cdot 64 = 65{,}536$개에 2 bytes를 곱하면 $131{,}072$ bytes = 128 KiB입니다.
+Layer가 다음 token을 볼 수 있는데, 그것이 바로 예측해야 할 답입니다. Causal mask가 빠졌을 때와 같은 누출이지만, convolution을 의심하는 사람은 적으므로 찾기가 더 어렵습니다. 생성할 때는 다음 token이 아직 없으므로 품질이 무너집니다. 이 convolution은 현재 token과 이전 token만 읽어야 합니다.
 
 </details>
 
@@ -5268,15 +5238,9 @@ S1 = S0 + U.T @ K
 > - \`torch.linalg.solve_triangular\`: $AU = \\text{rhs}$가 되는 $U$를 찾습니다. \`upper=False\`는 $A$가 대각선 아래쪽에 채워져 있다는 뜻입니다. $U$의 $t$번째 행이 $u_t$, 곧 token $t$가 실제로 쓰는 값입니다.
 > - \`S1 = S0 + U.T @ K\`: \`C\`번의 쓰기를 한꺼번에 더합니다. 결과는 token마다 loop를 돌린 것과 같습니다.
 
-<details><summary>풀어 보기: T = 4,096이고 C = 64입니다. 순차 단계는 몇 개이고, 각 triangular system의 크기는 얼마일까요?</summary>
+<details><summary>골라 보기: 가장 작은 chunk인 C = 1에서는 무엇이 문제이고, 가장 큰 C = T에서는 무엇이 문제일까요?</summary>
 
-$4096/64 = 64$개의 순차 chunk 단계가 있고, 각 단계에서 $64 \\times 64$ system을 풉니다. 단순한 loop는 4,096단계입니다.
-
-</details>
-
-<details><summary>풀어 보기: S₀ = 0이고 두 단계 모두 β = 1입니다. 단위 길이 key에 대해 k₁·k₂ = 0.6, v₁ = 10, v₂ = 8입니다. u₁과 u₂를 구하세요.</summary>
-
-$u_1 = 10$입니다. 그러면 $u_2 = 8 - 10 \\cdot 0.6 = 2$입니다. $k_2$로 읽어서 확인하면 $10 \\cdot 0.6 + 2 = 8$입니다. 마지막에 쓴 key에 대해서는 앞에서 말한 대로 정확합니다.
+$C = 1$이면 token 하나가 chunk 하나입니다. 느린 loop로 되돌아가고 GPU는 대부분 쉽니다. $C = T$이면 단계는 하나뿐이지만 표 $KK^\\top$가 다시 $T \\times T$가 됩니다. Linear attention이 피하려던 바로 그 비용입니다. 그 사이의 크기를 고르면 표는 작게 유지되면서 GPU는 계속 일합니다.
 
 </details>
 `,"../content/ko/m6.md":`# Looped transformer
@@ -5343,9 +5307,9 @@ class Looped(nn.Module):
 
 초기의 동기는 압축이었습니다. 최근의 동기는 **reasoning**입니다. 텍스트를 더 생성하지 않고도 어려운 문제에 더 많은 사고 단계를 쓰자는 것입니다.
 
-<details><summary>풀어 보기: prelude layer 2개, core layer 4개, coda layer 2개, loop 32번입니다. Effective depth는 얼마이고, 자체 weights가 있는 layer는 몇 개일까요?</summary>
+<details><summary>골라 보기: 휴대폰 앱의 답이 너무 느립니다. Weights가 4분의 1인 looped 모델을 4번 돌리면 빨라질까요?</summary>
 
-Effective depth는 $2 + 4 \\cdot 32 + 2 = 132$입니다. Weights가 있는 layer는 $8$개입니다. 이것이 Huginn의 구성입니다.
+기대하지 않는 편이 좋습니다. 실행하는 layer 수가 같으므로 계산량도 같습니다. 줄어드는 것은 다운로드 크기와 weights가 차지하는 메모리입니다. Looping은 모델이 들어가지 않을 때 좋은 방법이지, 느리기만 할 때 쓰는 방법이 아닙니다.
 
 </details>
 
@@ -5407,9 +5371,9 @@ Layer 하나를 6번 반복한 모델은 layer parameter를 약 6분의 1만 쓰
 
 합리적인 해석은 이렇습니다. 사실은 parameter에 저장되는데 looped 모델에는 parameter가 더 적습니다. Loop는 **저장 공간**이 아니라 **처리 단계**를 늘립니다.
 
-<details><summary>풀어 보기: 각 token은 1단계 뒤 목적지를 압니다. 모든 token이 32단계 뒤 목적지를 알 때까지 doubling을 몇 번 해야 할까요?</summary>
+<details><summary>생각해 보기: 사슬은 8 hops인데 모델이 doubling loop 2번 만에 멈춥니다. 무엇을 답할까요?</summary>
 
-$1 \\to 2 \\to 4 \\to 8 \\to 16 \\to 32$이므로 다섯 번이며, 이는 $\\log_2 32$입니다.
+4 hops 떨어진 글자입니다. 닿는 거리가 1, 2, 4로 늘기 때문입니다. 사슬에 실제로 있는 글자라서 제대로 된 답처럼 보입니다. 일이 끝나지 않았다는 표시는 어디에도 없습니다. 모델이 언제 멈춰야 하는지 아는 방법은 lesson 5에서 다룹니다.
 
 </details>
 
@@ -5487,9 +5451,9 @@ $$
 
 Universal Transformer는 반복마다 step embedding을 더합니다. 다른 방법들은 완화된 공유를 사용합니다. 예를 들어 $W_r = W + B_rA_r$처럼 loop마다 작은 보정을 더하며, 여기서 두 번째 부분은 low-rank입니다. 두 방법 모두 반복마다 역할을 특화할 수 있게 하지만, 그 대가로 모델이 training 때 쓴 loop 횟수에 묶입니다.
 
-<details><summary>풀어 보기: g = 0.5, e = 3, h₀ = 0입니다. Fixed point는 얼마이고, loop를 3번 돈 뒤 h는 얼마일까요?</summary>
+<details><summary>생각해 보기: 10번의 loop로 학습한 모델을 100번 돌립니다. Gain이 0.5이면 어떻게 되고, 1.1이면 어떻게 될까요?</summary>
 
-$h^* = 3/(1 - 0.5) = 6$입니다. Loop별 값은 $3,\\ 4.5,\\ 5.25$입니다. 남은 오차는 $0.75 = 6 \\cdot 0.5^3$입니다.
+0.5이면 거의 변하지 않습니다. 10번 돌면 거리가 $0.5^{10} \\approx 0.001$만 남으므로, 90번을 더 돌려도 안전하지만 쓸모가 없습니다. 1.1이면 거리가 $1.1^{100} \\approx 14{,}000$배로 커져서 출력이 망가집니다. Loop 수를 늘리기 전에 state가 한곳에 머무르는지 확인하세요.
 
 </details>
 
@@ -5553,9 +5517,9 @@ $$
 
 Autograd는 추가 코드 없이 이를 처리합니다. 여기서 알아 둘 만한 결과는 이 항들이 서로 다른 방향을 가리킬 수 있다는 점입니다. Loop 1은 어떤 weight가 커지기를 원하고 loop 6은 작아지기를 원하면 둘은 일부 상쇄됩니다. 이 긴장이 공유의 대가입니다.
 
-<details><summary>풀어 보기: layer 4개짜리 core를 40번 반복하고, 마지막 8번에만 gradient를 흘립니다. 전체 backpropagation과 비교해 core의 activation 메모리는 어느 정도 비율로 필요할까요?</summary>
+<details><summary>생각해 보기: gradient가 32번의 loop 중 마지막 8번에만 닿습니다. Training은 어떤 실수를 볼 수 없을까요?</summary>
 
-$8/40 = 20\\%$입니다. Core의 layer 수는 약분되어 사라집니다.
+초반의 loop가 끝에서 필요한 것을 버리는 실수입니다. Gradient가 거기까지 가기 전에 멈추므로, 그 loop에게 무엇이 잘못되었는지 알려 주는 것이 없습니다. 하지만 듣기보다 심각하지는 않습니다. 모든 loop가 같은 weights를 쓰므로, 마지막 8번에서도 나타나는 나쁜 습관은 모든 loop에서 고쳐집니다.
 
 </details>
 
@@ -5614,9 +5578,9 @@ for r in range(max_loops):
 
 둘 다 어려운 문제에 더 많은 계산을 씁니다. Chain of thought는 중간 단계를 텍스트로 적습니다. 느리지만 읽을 수 있고, 메모를 제한 없이 저장할 수 있습니다. Loop는 hidden state를 다듬습니다. Token을 만들지 않지만 "메모"의 크기가 고정되어 있고 사람이 읽을 수 없습니다. 둘을 결합할 수도 있습니다.
 
-<details><summary>풀어 보기: sequence 네 개로 된 batch에서 각각 3, 5, 4, 12번의 loop가 필요합니다. 모두 끝났을 때 멈추는 경우의 계산량을 sequence별로 이상적으로 멈추는 경우와 비교하면 어떨까요?</summary>
+<details><summary>골라 보기: batch에서 일부 sequence가 일찍 끝나서 자리가 비어 있습니다. 서버는 그 자리에 무엇을 넣을 수 있을까요?</summary>
 
-함께 멈추면 $4 \\cdot 12 = 48$ sequence-loops입니다. 이상적인 경우는 $3 + 5 + 4 + 12 = 24$입니다. 계산의 절반이 낭비됩니다.
+기다리고 있는 다른 요청입니다. Looped 모델의 core는 모든 loop가 같은 weights를 쓰므로 이렇게 하기 쉽습니다. 한 sequence가 loop 9에 있고 옆의 sequence가 loop 1에 있어도 같은 계산을 함께 거칠 수 있습니다. 보통 모델에서는 layer 9와 layer 1의 weights가 다르므로 한 단계를 함께 쓸 수 없습니다.
 
 </details>
 `,"../content/ko/m7.md":`# Quantization
@@ -5694,9 +5658,9 @@ bit가 하나 늘 때마다 $s$가 (대략) 절반이 되므로, 제곱 오차�
 
 $s$가 작아지면 첫 번째 오차는 줄고 두 번째 오차는 늘어납니다. $s$를 고르는 일은 이 둘의 균형을 잡는 일입니다.
 
-<details><summary>풀어 보기: symmetric 4-bit이고 max |x| = 1.4입니다. x = 0.5를 quantize하세요.</summary>
+<details><summary>골라 보기: weights에 쓸 수 있는 메모리가 7 GB입니다. Parameter 70억 개(7 billion)를 8 bits로 쓰는 모델과 140억 개(14 billion)를 4 bits로 쓰는 모델 중 무엇을 고르겠습니까?</summary>
 
-$s = 1.4/7 = 0.2$입니다. $q = \\operatorname{round}(2.5)$는 정확히 두 정수의 중간이므로, half up 방식으로 rounding하면 3이고 half to even 방식이면 2입니다. $\\hat{x} = 0.6$ 또는 $0.4$이며, 어느 쪽이든 오차는 최악의 경우인 $0.1 = s/2$입니다.
+대개는 4 bits로 저장한 더 큰 모델입니다. 둘 다 7 GB입니다. 4 bits의 rounding error가 훨씬 크지만, 네트워크는 parameter가 절반인 것보다 작은 오차가 많은 것을 더 잘 견딥니다. 대규모 비교(Dettmers and Zettlemoyer, 2022)에서는 정해진 메모리를 쓸 때 거의 항상 4 bits가 가장 좋았습니다. 대가는 속도입니다. 큰 모델은 token마다 계산할 것이 더 많습니다.
 
 </details>
 
@@ -5791,9 +5755,9 @@ def dequantize(q, s, z):
 
 dequantize할 때는 빼기 *전에* float로 변환해야 합니다. \`uint8\`에서는 $3 - 5$가 한 바퀴 돌아 254가 됩니다.
 
-<details><summary>풀어 보기: 범위 [−1, 4.1]에 affine 8-bit를 적용합니다. s와 z를 구하세요.</summary>
+<details><summary>생각해 보기: 실제 0이 grid 위에 없어서 모든 0이 0.01로 돌아옵니다. 왜 보통의 rounding error보다 더 나쁠까요?</summary>
 
-$s = 5.1/255 = 0.02$이고 $z = \\operatorname{round}(1/0.02) = 50$입니다. 확인해 보면 $q = 50$은 정확히 0으로 복원됩니다.
+보통의 rounding error는 어떤 숫자에서는 위로, 어떤 숫자에서는 아래로 가므로 긴 합에서는 일부가 서로 지워집니다. 이 오차는 항상 같은 방향으로 갑니다. 모두 0이어야 할 입력 1,000개를 weight 1로 더하면 결과가 10만큼 틀립니다. 게다가 0은 아주 흔합니다.
 
 </details>
 
@@ -5850,9 +5814,9 @@ activation은 weight보다 quantize하기 어렵습니다. 대규모 언어 모�
 
 rotation은 익숙할 것입니다. RoPE에서처럼 orthogonal 행렬 $R$은 dot product를 그대로 보존합니다. $(Rx)^\\top(Ry) = x^\\top y$이기 때문입니다. RoPE에서는 rotation이 position을 나타냈고, 여기서는 outlier를 숨깁니다.
 
-<details><summary>풀어 보기: 행 A = [0.01, −0.02]와 B = [1.27, −0.5]를 symmetric 8-bit, per-tensor로 quantize합니다. A는 어떻게 될까요?</summary>
+<details><summary>생각해 보기: 그룹이 작을수록 오차도 작습니다. 왜 모든 weight에 자기만의 scale을 주지 않을까요?</summary>
 
-$s = 1.27/127 = 0.01$이므로 A는 $[1, -2]$가 됩니다. 값은 정확하지만 127개 level 중 2개만 씁니다. 4 bits에서는 $s = 1.27/7 \\approx 0.181$이고 A는 $[0, 0]$이 됩니다. 행이 지워진 것입니다.
+그러면 16-bit scale이 붙은 4-bit weight 하나에 $4 + 16/1 = 20$ bits가 들어, 처음의 16보다 많아집니다. Scale이 곧 weight가 된 셈입니다. 절약은 함께 쓰는 데서 나옵니다. 많은 weight가 scale 하나를 함께 쓸수록 싸지지만, 그룹 안의 큰 weight 하나 때문에 손해 보는 weight도 많아집니다.
 
 </details>
 
@@ -5978,9 +5942,9 @@ contractive loop에서는 오차가 유한한 범위에 머뭅니다. $\\rho \\g
 3. 어떤 layer를 더 높은 정밀도로 남겼습니까? 흔히 embedding, output head, norm입니다.
 4. *여러분의* 작업 유형과 *여러분의* context 길이에서 평가했습니까? perplexity의 작은 변화가 특정 능력의 큰 변화를 가릴 수 있습니다.
 
-<details><summary>풀어 보기: ε² = 1이고 α = 0.8입니다. 정상 상태의 오차 variance는 얼마입니까?</summary>
+<details><summary>생각해 보기: state를 성긴 grid에 저장하고, token마다 반 step보다 작게 바꿉니다. 1,000 tokens 뒤에는 무엇이 남을까요?</summary>
 
-$\\frac{1}{1 - 0.64} = 2.78$입니다.
+아무것도 남지 않습니다. 매번 rounding이 값을 원래 자리로 되돌려 놓습니다. 작은 변화 1,000개를 모두 모으면 컸을 수도 있지만, 하나씩 따로 사라집니다. Layer는 계속 쓰는데 memory는 움직이지 않습니다. State를 더 높은 정밀도로 두어야 하는 또 하나의 이유입니다.
 
 </details>
 `,"../content/ko/m8.md":`# 최신 architecture 읽기
@@ -6028,9 +5992,9 @@ config = {
 
 MoE layer는 FFN 하나를 여러 개로 바꾸고, 작은 router가 token마다 그중 몇 개를 고릅니다. **전체** parameter 수는 필요한 메모리를 정하고, **활성화된** parameter 수는 계산량을 정합니다. "80B-A3B"는 전체 80B(800억)개, 활성화 3B(30억)개라는 뜻입니다. MoE는 block에서 *feature를 섞는* 절반을 바꾸므로, 이 과정에 나온 어떤 token mixer와도 자유롭게 결합됩니다.
 
-<details><summary>풀어 보기: hidden_size 4096, head 32개, KV head 8개이고 head_dim은 주어지지 않았습니다. head_dim과 KV head 하나당 query head 수는 얼마입니까?</summary>
+<details><summary>실수 찾기: "80B-A3B는 활성 parameter가 30억 개(3 billion)뿐이니 4 bits로 저장하면 메모리가 1.5 GB만 필요하다."</summary>
 
-$4096/32 = 128$입니다. $32/8 = 4$이므로 query head 4개가 KV head 하나를 공유합니다.
+Router는 다음 token에 어떤 expert든 고를 수 있으므로, 800억 개(80 billion)의 parameter가 모두 메모리에 있어야 합니다. 4 bits라면 40 GB입니다. 30억 개(3 billion)라는 숫자는 token마다 얼마나 계산하는지를 알려 줍니다. 크기에 비해 빠른 이유는 설명하지만, 필요한 메모리는 알려 주지 않습니다.
 
 </details>
 
@@ -6074,9 +6038,9 @@ attention layer는 linear layer가 이미 context 정보를 더해 놓은 hidden
 
 계산량이 완전히 linear해진 것은 아닙니다. attention layer 12개는 새 token마다 여전히 cache 전체를 읽습니다. hybrid는 quadratic 항을 4분의 1로 줄이지만 없애지는 못합니다.
 
-<details><summary>풀어 보기: 어떤 hybrid는 layer가 40개이고, 5개 중 1개가 attention이며, 크기 128인 KV head가 4개이고, 16-bit입니다. token마다 cache는 몇 bytes입니까?</summary>
+<details><summary>생각해 보기: 이 모델에는 attention layer가 12개 있습니다. 왜 모두 끝에 두지 않고 사이사이에 나누어 둘까요?</summary>
 
-attention layer가 8개이므로 $2 \\cdot 8 \\cdot 4 \\cdot 128 \\cdot 2 = 16{,}384$ bytes, 즉 token마다 16 KiB입니다.
+Attention이 찾아온 것은 뒤따르는 layer들이 써야 합니다. 12개를 모두 끝에 두면 앞의 36개 layer는 흐릿한 memory만 가지고 일하고, 정확한 이름이나 숫자는 일이 거의 끝났을 때 도착합니다. 나누어 두면 모델이 찾아보고, 그것으로 일하고, 다시 찾아볼 수 있습니다. 이것은 논리일 뿐 측정 결과가 아닙니다. 가장 좋은 배치는 시험해서 찾습니다.
 
 </details>
 
@@ -6140,7 +6104,7 @@ scalar와 달리 대각 행렬은 $I - \\beta k k^\\top$와 곱하는 순서를 
 3. 병렬로 학습시킬 수 있습니까? 어떻게 합니까?
 4. baseline은 무엇이었으며, 똑같이 잘 tuning되었고 크기도 같았습니까?
 
-<details><summary>풀어 보기: Diag(α_t)의 모든 항목을 scalar a로 두세요. 무엇이 됩니까?</summary>
+<details><summary>스스로 확인하기: Diag(α_t)의 모든 항목을 scalar a로 두세요. 무엇이 됩니까?</summary>
 
 $\\operatorname{Diag}(\\alpha_t) = aI$이고 이 행렬은 어떤 행렬과도 곱하는 순서를 바꿀 수 있으므로, $S_t = a(I - \\beta k k^\\top)S_{t-1} + \\beta k v^\\top$입니다. 이것은 Gated DeltaNet을 transpose한 것입니다.
 
@@ -6204,9 +6168,9 @@ $$
 - **여러 단계를 거치는 문제에서 실패합니까?** depth나 단계 수의 문제입니다. chain of thought나 looping을 쓰세요.
 - **정확한 세부 사항을 잊습니까?** recall을 살펴보세요. attention layer를 늘리거나 retrieval을 쓰세요.
 
-<details><summary>풀어 보기: cache가 32 GiB입니다. layer 4개 중 1개만 attention인 hybrid를 쓰고 16-bit에서 8-bit로 바꿉니다. linear state를 무시하면 새 크기는 얼마입니까?</summary>
+<details><summary>골라 보기: 모델이 20,000 tokens 뒤에 메모리가 부족해집니다. 누군가 weights를 quantize하자고 합니다. 이것으로 해결될까요?</summary>
 
-$32 / 4 / 2 = 4$ GiB입니다.
+문제를 뒤로 미룰 뿐입니다. Weights가 작아지면 정해진 양의 메모리가 한 번 생기므로 더 늦게 멈추지만, cache는 여전히 token마다 커집니다. 글의 최대 길이가 정해져 있다면 이것으로 충분할 수도 있습니다. 그렇지 않다면 커지는 쪽을 고치세요. Cache를 quantize하거나, KV head나 attention layer가 더 적은 모델을 씁니다.
 
 </details>
 
